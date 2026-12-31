@@ -1,3 +1,4 @@
+import { mockRuntime } from './isolated-instance.mjs';
 // Regression tests for device identification / failed device reads / honest write results / probe leftovers.
 // Simulated CLI only (fake.ps1 replacing alienrgb-cli). Never touches real lights.
 // Usage: node tests/device-safety.mjs [packageDir]   (packageDir defaults to the parent of tests/)
@@ -72,6 +73,7 @@ class Studio {
     const port = srv.address().port; await new Promise(r => srv.close(r));
     assert.notEqual(port, 18751);
     this.base = 'http://' + host + ':' + port;
+    await mockRuntime(this.f('YMCC-Runtime.ps1'), port);
     this.child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.f('AlienFX-Studio.ps1'),
       '-NoBrowser', '-Port', String(port), '-MaxMinutes', '4', ...extra], { cwd: this.dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     this.child.stdout.on('data', b => { this.logs += b; }); this.child.stderr.on('data', b => { this.logs += b; });

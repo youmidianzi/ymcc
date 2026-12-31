@@ -1,3 +1,4 @@
+import { mockRuntime } from './isolated-instance.mjs';
 // Rainbow wave (AWCC original) tests. Simulated CLI and simulated HID only; never touches real lights.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -56,6 +57,7 @@ class Studio {
     const srv = createServer(); srv.listen(0, host); await once(srv, 'listening');
     const port = srv.address().port; await new Promise(r => srv.close(r));
     this.port = port; this.base = 'http://' + host + ':' + port;
+    await mockRuntime(this.f('YMCC-Runtime.ps1'), port);
     this.child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.f('AlienFX-Studio.ps1'), '-NoBrowser', '-Port', String(port), '-MaxMinutes', '4', ...extra], { cwd: this.dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     this.logs = '';
     this.child.stdout.on('data', b => { this.logs += b; }); this.child.stderr.on('data', b => { this.logs += b; });
@@ -172,7 +174,7 @@ await test('same local-only checks as other endpoints; GET refused; bad speed re
     r = await s.raw('POST', '/api/rainbow-wave', { headers: { 'Content-Type': 'text/plain' }, body: '{}' });
     assert.equal(r.status, 415);
     assert.deepEqual(s.since(m).hid, []);
-    r = await s.post('/api/rainbow-wave', { speed: 'slow' }, { Origin: 'http://127.0.0.1:' + s.port });
+    r = await s.post('/api/rainbow-wave', { speed: 'slow' }, { Origin: 'http://127.0.0.1:' + s.port, 'X-YMCC-Instance': (await s.raw('GET','/api/instance')).body.instance });
     assert.equal(r.status, 200, JSON.stringify(r.body));
   } finally { await s.kill(); }
 });

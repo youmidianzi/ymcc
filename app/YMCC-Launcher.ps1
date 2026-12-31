@@ -1,112 +1,131 @@
-﻿# YMCC-Launcher.ps1
-# 「双击启动 YMCC.cmd」调用本脚本：检查是否已在运行、启动本地服务、打开页面，并用中文提示下一步。
-# 只访问 http://127.0.0.1:18751/ ，不结束任何不是本脚本启动的进程。
-param([Parameter(ValueFromRemainingArguments = $true)][string[]]$StudioArgs)
+﻿# Normal desktop and CMD entries always go through the same instance checks.
+param(
+    [switch]$Adapter, [switch]$NoBrowser, [switch]$DesktopLaunch,
+    [switch]$CheckOnly, [double]$MaxMinutes=0, [switch]$TrayOnly
+)
+$ErrorActionPreference='Stop'
+$here=$PSScriptRoot
+. (Join-Path $here 'YMCC-Runtime.ps1')
+$studio=Join-Path $here 'AlienFX-Studio.ps1'
+$url="http://127.0.0.1:$($script:YmccPort)/"
+if ($Adapter) { $url += '#adapter' }
 
-$ErrorActionPreference = 'Stop'
-try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
-
-$here = $PSScriptRoot
-$studio = Join-Path $here 'AlienFX-Studio.ps1'
-$port = 18751
-$url = "http://127.0.0.1:$port/"
-
-function Say([string]$text, [string]$color = 'Gray') { Write-Host $text -ForegroundColor $color }
-function Pause-Window { Write-Host ''; try { [void](Read-Host '按回车键关闭这个窗口') } catch {} }
-
-Say ''
-Say '  YMCC 有米控制中心 · 有米电子 · youmidianzi.com' 'Cyan'
-Say ''
-
-if (-not (Test-Path -LiteralPath $studio)) {
-    Say '  没有找到 YMCC 的程序文件。' 'Yellow'
-    Say '  请先把压缩包整个解压出来，再打开解压后的文件夹，双击「双击启动 YMCC」。' 'Yellow'
-    Pause-Window
-    exit 1
-}
-
-function Test-PortOpen {
-    $c = New-Object System.Net.Sockets.TcpClient
-    try {
-        $iar = $c.BeginConnect('127.0.0.1', $port, $null, $null)
-        if (-not $iar.AsyncWaitHandle.WaitOne(600)) { return $false }
-        $c.EndConnect($iar)
-        return $true
-    } catch { return $false } finally { $c.Close() }
-}
-
-# 返回 'ymcc'（确认是 YMCC）、'other'（端口被别的程序占用）或 'closed'（没有程序在监听）
-function Get-PortOwner {
-    if (-not (Test-PortOpen)) { return 'closed' }
-    try {
-        $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$port/api/status")
-        $req.Proxy = $null
-        $req.Timeout = 3000
-        $req.ReadWriteTimeout = 3000
-        $resp = $req.GetResponse()
-        try {
-            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
-            $text = $sr.ReadToEnd()
-        } finally { $resp.Close() }
-        $j = $text | ConvertFrom-Json
-        if ($j -and $j.ok -eq $true -and [string]$j.app -eq 'YMCC') { return 'ymcc' }
-        return 'other'
-    } catch { return 'other' }
-}
-
-function Open-Page([string]$hash = '') { Start-Process ($url + $hash) }
-
-$owner = Get-PortOwner
-if ($owner -eq 'ymcc') {
-    Say '  YMCC 已经在运行，正在打开页面……' 'Green'
-    Open-Page
-    Start-Sleep -Milliseconds 1200
-    exit 0
-}
-if ($owner -eq 'other') {
-    Say "  端口 $port 被另一个程序占用了，YMCC 无法启动。" 'Yellow'
-    Say '  请重新启动电脑后再双击「双击启动 YMCC」。如果仍然这样，请联系有米电子。' 'Yellow'
-    Pause-Window
-    exit 2
-}
-
-Say '  正在启动 YMCC，浏览器稍后会自动打开页面……'
-Say '  使用期间请不要关闭这个窗口；要退出时，在页面右上角点「一键退出」，这个窗口会自己关闭。'
-Say ''
-
-$argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $studio + '"'))
-if ($StudioArgs) { $argList += $StudioArgs }
-$code = 0
-try {
-    $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $argList -WorkingDirectory $here -NoNewWindow -PassThru -Wait
-    $code = $p.ExitCode
-} catch {
-    Say '  YMCC 没能启动。' 'Yellow'
-    Say "  原因：$($_.Exception.Message)" 'Yellow'
-    Say '  请再双击一次「双击启动 YMCC」。' 'Yellow'
-    Pause-Window
-    exit 1
-}
-
-if ($code -eq 0) {
-    # 正常退出（页面「一键退出」、网页停止或 studio_stop.flag）：窗口直接关闭
-    exit 0
-}
-
-Say ''
-if ($code -eq 3) {
-    $owner = Get-PortOwner
-    if ($owner -eq 'ymcc') {
-        Say '  YMCC 已经在运行，正在打开页面……' 'Green'
-        Open-Page
-        Start-Sleep -Milliseconds 1200
-        exit 0
+function Show-YmccMessage([string]$text) {
+    if ($DesktopLaunch -and !$NoBrowser -and !$CheckOnly) {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][Windows.Forms.MessageBox]::Show($text,'YMCC 2.0 测试版','OK','Information')
+    } else {
+        Write-Host $text -ForegroundColor Yellow
+        if (!$NoBrowser -and !$CheckOnly) { [void](Read-Host '按回车键关闭窗口') }
     }
-    Say "  端口 $port 被另一个程序占用了，YMCC 无法启动。" 'Yellow'
-    Say '  请重新启动电脑后再双击「双击启动 YMCC」。如果仍然这样，请联系有米电子。' 'Yellow'
-} else {
-    Say '  YMCC 已停止，或者没能启动。' 'Yellow'
-    Say '  请再双击一次「双击启动 YMCC」。如果还是不行，请把 app 文件夹里的 studio.log 发给有米电子。' 'Yellow'
 }
-Pause-Window
+
+function Get-LocalReply([int]$number,[string]$path) {
+    # Closed loopback ports may take longer than HttpWebRequest.Timeout to refuse on Windows.
+    # Only the listener's atomic registration grants control, even when a probe times out.
+    $socket=New-Object Net.Sockets.TcpClient
+    try {
+        $attempt=$socket.BeginConnect([Net.IPAddress]::Loopback,$number,$null,$null)
+        if (!$attempt.AsyncWaitHandle.WaitOne(250)) { return '' }
+        $socket.EndConnect($attempt)
+    } catch { return '' } finally { $socket.Close() }
+    $r=[Net.HttpWebRequest]::Create("http://127.0.0.1:$number/$path")
+    $r.Proxy=$null
+    $r.AllowAutoRedirect=$false
+    $r.Timeout=1200
+    $r.ReadWriteTimeout=1200
+    $resp=$null
+    try {
+        $resp=$r.GetResponse()
+        if ([int]$resp.StatusCode -ne 200) { return 'busy' }
+        $sr=New-Object IO.StreamReader($resp.GetResponseStream(),[Text.Encoding]::UTF8)
+        try {
+            $buf=New-Object char[] 4096
+            $n=$sr.ReadBlock($buf,0,$buf.Length)
+            return [string]::new($buf,0,$n)
+        } finally { $sr.Dispose() }
+    } catch {
+        if ($_.Exception.GetBaseException() -is [Net.Sockets.SocketException] -and
+            $_.Exception.GetBaseException().SocketErrorCode -eq 'ConnectionRefused') { return '' }
+        return 'busy'
+    } finally { if ($resp) { $resp.Close() } }
+}
+
+function Get-YmccOwner {
+    # Check the original page title, not /api/status (which samples hardware in 1.x).
+    $old=Get-LocalReply $script:PreviousPort ''
+    if ($old -match '<title>YMCC 有米控制中心') { return 'legacy' }
+    if ($old -match '<title>YMCC · 切换版本') {
+        try {
+            $j=(Get-LocalReply $script:YmccPort 'api/instance') | ConvertFrom-Json
+            if ($j.app -ceq 'YMCC' -and $j.role -ceq 'control' -and $j.version -ceq $script:YmccVersion -and
+                $j.copy -ceq $script:YmccCopy -and $j.instance -cmatch '^[a-f0-9]{32}$' -and [IO.File]::Exists($script:InstanceFile) -and
+                [IO.File]::ReadAllText($script:InstanceFile) -ceq $j.instance) { return 'self' }
+        } catch {}
+        return 'other-copy'
+    }
+    if ($old -or (Get-LocalReply $script:YmccPort 'api/instance')) { return 'busy' }
+    return 'free'
+}
+
+function Show-YmccOwner([string]$owner) {
+    if ($owner -eq 'self') {
+        if (!$NoBrowser -and !$CheckOnly -and !$TrayOnly) { Start-Process $url }
+        return
+    }
+    if ($owner -eq 'legacy') {
+        if ($DesktopLaunch -and !$NoBrowser -and !$CheckOnly) {
+            Add-Type -AssemblyName System.Windows.Forms
+            $message="1.x 正在运行。先看看 2.0 的温度栏和风扇面板吗？`n`n预览使用示例读数，不会接管灯光。要正式切换，请在 1.x 点「一键退出」，再打开 2.0。"
+            if ([Windows.Forms.MessageBox]::Show($message,'YMCC 2.0 测试版','YesNo','Information') -eq 'Yes') {
+                $preview=[uri]::new((Join-Path $here 'studio_ui.html')).AbsoluteUri
+                Start-Process ($preview+'#thermals')
+            }
+        } else {
+            Show-YmccMessage 'YMCC 1.x 正在运行，灯光保持不变。要试用 2.0，请先在原版页面点击「一键退出」，再双击「YMCC 2.0 测试版」。'
+        }
+    } elseif ($owner -eq 'other-copy') {
+        Show-YmccMessage '另一个 YMCC 测试副本正在运行。请先从原副本的托盘菜单一键退出。'
+    } else {
+        Show-YmccMessage '本机服务正在启动或端口被占用。没有接管设备，请稍后再试。'
+    }
+}
+
+# The winning process binds the HTTP prefixes before loading devices and writing
+# its instance file. Wait for its identity, never start another writer while busy.
+function Wait-YmccOwner([string]$current) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    while($current -in 'busy','other-copy' -and $watch.ElapsedMilliseconds -lt 5200){
+        Start-Sleep -Milliseconds 200
+        $next=Get-YmccOwner
+        if($next -eq 'free'){return 'busy'}
+        $current=$next
+    }
+    return $current
+}
+$owner=Get-YmccOwner
+if ($CheckOnly) { Write-Output $owner; exit 0 }
+$owner=Wait-YmccOwner $owner
+if ($owner -ne 'free') {
+    Show-YmccOwner $owner
+    if ($owner -eq 'self') { exit 0 }
+    exit 3
+}
+if (!(Test-Path -LiteralPath $studio -PathType Leaf)) {
+    Show-YmccMessage '缺少程序文件。请完整解压 YMCC 2.0 测试版。'
+    exit 1
+}
+# Run in a child script scope, without a second resident PowerShell process.
+$launch=@{Port=$script:YmccPort; NoBrowser=$NoBrowser; Tray=(!$NoBrowser); Adapter=$Adapter; MaxMinutes=$MaxMinutes; TrayOnly=$TrayOnly}
+$code=1
+try {
+    & $studio @launch
+    $code=$LASTEXITCODE
+} catch { Show-YmccMessage "启动失败。$($_.Exception.Message)"; exit 1 }
+if ($code -eq 0) { exit 0 }
+if ($code -eq 3) {
+    $owner=Wait-YmccOwner (Get-YmccOwner)
+    Show-YmccOwner $owner
+    if ($owner -eq 'self') { exit 0 }
+} else { Show-YmccMessage 'YMCC 2.0 未能启动。请检查 app 目录的 studio.log 和程序文件是否齐全。' }
 exit $code

@@ -1,187 +1,145 @@
-# YMCC（有米控制中心 · Youmi Command Center）
+# YMCC 有米控制中心 · 2.0.0-alpha.1
 
-原名 Youmi FX（有米灯效工坊）。
+Windows 工具 · 2.0 独立测试版 · 灯光、风扇与可选手机控制　[有米电子 · 烟台　youmidianzi.com](https://youmidianzi.com/)
 
-**YMCC（有米控制中心，Youmi Command Center）** 是由 [有米电子 (youmidianzi.com)](https://youmidianzi.com) 发布的第三方 Windows 灯效控制工具，面向 Alienware Area-51 与 Dell G16 游戏本，通过本地网页控制键盘与机身灯光。
+## 第一次使用
 
-**YMCC (Youmi Command Center)** is a third-party Windows lighting control tool by [Youmi Electronics (youmidianzi.com)](https://youmidianzi.com) for Alienware Area-51 and Dell G16 laptops, controlled from a local web page.
+1. 从 [GitHub 预发布页](https://github.com/youmidianzi/ymcc/releases/tag/v2.0.0-alpha.1) 下载 **YMCC-v2.0.0-alpha.1-win.zip**，核对 SHA-256，完整解压到新目录。保留原有 1.x 文件夹和配置。
+2. 退出旧版后双击 **双击启动 YMCC.cmd**，先核对首页机型。点「手机扫码」可连接同一可信局域网的手机。浏览器报告证书不受信任时请暂停配对，参阅[手机 HTTPS 说明](手机HTTPS配置.md)。
+3. 首次查看温度和转速可选「授权读取」。散热调节是实验功能，按机型和验证结果开放。调节时请留在电脑旁核对实际 RPM，避免多个控制程序同时切档。退出前恢复原厂自动并核对结果。若曾更改 CPU 温控点，需单独恢复原值。
+4. 需要回退时，断开手机、关闭独立散热窗口，在 2.0 点「一键退出」，再打开[正式版 1.1.3](https://github.com/youmidianzi/ymcc/releases/tag/v1.1.3)。
 
-> 版本 / Version: **v1.1.3** · 许可证 / License: MIT
-> **第三方工具，非 Dell / Alienware 官方产品，与 AWCC 无隶属关系。**
-> **Third-party tool, not a Dell / Alienware official product, and not affiliated with AWCC.**
+**本次亮点**　支持电脑和手机查看温度、风扇转速及趋势。适配机型可调灯效和散热。音乐联动默认使用电脑播放声，麦克风需单独开启。加入《燕云十六声》快捷键配色，匹配的 A51 16 键盘和触摸板可在「本机 → 灯效」尝试「怦然心动」。18 寸触摸板仍待实机验证。
 
----
+## 测试机之间传文件
 
-## 亮点 / Highlights
+**用 NAS 中转**　将同一版本的 ZIP 和 `.sha256` 放在内网共享目录，测试机复制到本地，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对 ZIP 和已知校验值，解压到新目录后启动。建议测试机只读领取包，报告单独存放。双击「采集机型信息.cmd」后先检查选中的 JSON，按机型和日期放入约定的回传目录。不要传整个运行目录、手机配对信息、证书私钥或客户配置。YMCC 不会自动上传，也不需要为此开公网端口。
 
-- **纯脚本，无新增编译程序**：主体为 PowerShell 脚本 + 本地网页，不新增任何编译的 `.exe`，下载解压后即可直接运行。
-  *Pure scripts*: PowerShell + a local web UI, with no newly compiled `.exe`.
-- **三机型自动识别 / Auto-detects three models**:
+可使用 [Windows 就近共享](https://support.microsoft.com/zh-cn/windows/experience/connectivity-networking/share-things-with-nearby-devices-in-windows)。两台电脑临时开启就近共享，在原电脑右键测试 ZIP，选择「共享」并核对目标电脑，在测试机接收后完整解压到新目录。需要回传时，运行「采集机型信息.cmd」，程序会在资源管理器选中本次 JSON。先核对报告，再手动共享给原电脑。完成后恢复原就近共享设置。YMCC 不代发文件，不需要启用手机遥控。
 
-  | 机型 Model | 代号 Code | 灯珠 LEDs |
-  | :--- | :--- | ---: |
-  | Alienware 16 Area-51 | `AA16250` | 133 |
-  | Alienware 18 Area-51 | `AA18250` | 147 |
-  | Dell G16 7630 | `0BFA` | 88 |
+## 新机型检查
 
-- **123 套软件与游戏快捷键分色灯 / 123 shortcut color-map presets**：剪映专业版、剪映专业版 · Premiere Pro 预设、Premiere、Photoshop、Excel、浏览器（Chrome / Edge）、英雄联盟 · 经典 QWER、英雄联盟 · 2026 WASD。按功能给按键分区上色，按住 `Ctrl` / `Shift` / `Alt` 时实时切换到对应组合键配色。
-  Jianying Pro (two presets), Premiere, Photoshop, Excel, Browser, League of Legends classic QWER and 2026 WASD, plus 115 more game and software presets in 12 categories. Holding `Ctrl` / `Shift` / `Alt` switches to combo-key colors live.
-- **首页快捷键下拉菜单 / Shortcut menu on the home page**：「光效」页顶部的「快捷键」下拉菜单按分类列出全部预设，选中即应用；可重新应用、退出快捷键，也可在键帽下方显示或隐藏功能名。「快捷键」页改为下拉菜单，保留导入和图例。
-  The shortcut menu at the top of the lighting page lists every preset by category. Function names can be shown under the keycaps.
-- **快捷键与机身彩虹共存 / Shortcuts alongside chassis rainbow**：快捷键灯效只写键盘。触摸板、后边灯条、外星人头 logo、风扇灯的彩虹波动可以和快捷键配色同时使用；打开键盘彩虹时仍会退出快捷键。
-  Shortcut lighting writes the keyboard only, so chassis rainbow zones can keep playing. Turning on the keyboard rainbow still leaves shortcut mode.
-- **游戏事件灯效 / Game event lighting**：CS2、Dota 2 和英雄联盟的事件按七类节奏播放。闪光弹等强光事件改为亮一次后逐段变暗，不再黑白反复闪。在 Alienware 16 Area-51 上，键盘整帧一次提交；游戏灯效不写电源键。
-  CS2, Dota 2 and League of Legends events use seven rhythm styles. On Alienware 16 Area-51 the keyboard frame is committed at once; game effects do not write the power button.
-- **英雄联盟官方本地接口全套对局联动 / League of Legends live match sync**（官方 Live Client Data API，`https://127.0.0.1:2999`）：
-  - 血蓝双条：`F1–F6` 血量、`F7–F12` 蓝量/能量，后灯条同步；
-  - 阵亡白幕与复活倒计时提醒，复活瞬间提示；
-  - 金币达到阈值时商店键 `P` 闪金提醒回城出装；
-  - 升级闪光，6 / 11 / 16 级大招解锁提示；
-  - 击杀、助攻、多杀、一血、推塔、小龙、大龙、先锋、虚空巢虫、团灭、破水晶、胜负等事件灯效。
-- **屏幕动作条取点冷却与氛围光 / On-screen skill cooldown sampling & ambilight**：在屏幕上标记技能图标位置，按图标亮暗提示冷却/就绪；也可让机身灯跟随屏幕主色变化。只读取屏幕像素，不读取游戏内存。
-  Samples screen pixels only; never reads game memory.
+测试版会先核对厂商、完整型号和机箱信息。未收录的戴尔、外星人笔记本默认进入只读页。电脑和配对手机按实际读数显示通道，0 RPM 表示读到停转，破折号表示缺测。遇到多接口时不会自动选设备。只读页暂不提供外接灯效控制。查看[自动适配方案与报告字段](自动适配方案.md)。
 
-## 快速启动 / Quick Start
+双击「采集机型信息.cmd」生成本机只读报告。星舰 A16、16X 与 XPS 13 仍仅开放监测。星刃 DA15260 默认只读，电脑端可对匹配现场记录的样机分别验证 G 散热档与双风扇。详见 [A15 现场记录](机型能力与验收.md#星刃-a15-现场记录)。具体型号、验证范围和同负载对比见[机型能力与验收](机型能力与验收.md)。
 
-图示说明见 `使用说明.html`（双击即可用浏览器打开）。
+### 星刃 A15 键盘背光
 
-1. **解压** `YMCC-v1.1.3-win.zip` 到任意文件夹。请不要在压缩包里直接双击。
-   *Extract* the zip to any folder first.
-2. 打开解压后的 `YMCC-v1.1.3` 文件夹，**双击** `双击启动 YMCC.cmd`。
-   *Double-click* `双击启动 YMCC.cmd`.
-3. 浏览器会自动打开 **http://127.0.0.1:18751/**；若未自动打开，手动在浏览器输入该地址即可。
-   Your browser opens **http://127.0.0.1:18751/** automatically; otherwise open it manually.
+白色背光可用键盘上的背光图标键调节。双击「采集机型信息.cmd」时，程序尝试只读查询 DA15260 的 BIOS 键盘照明选项，显示在窗口中并写入报告的 keyboardBacklight 字段。结果取决于本机是否提供[戴尔 BIOS 枚举接口](https://www.dell.com/support/kbdoc/en-us/000203831/how-to-use-log-collector-in-windows)。未读到选项时保留未知状态。快捷键实际循环档位需观察实机，YMCC 未开放亮度写入。
 
-- 已经在运行时，再双击 `双击启动 YMCC.cmd` 只会打开页面，不会重复启动。
-- 第二天或软件停止后，再双击同一个 `双击启动 YMCC.cmd` 即可。软件不会定时自动退出。
-- 退出：在页面右上角点「**一键退出**」。YMCC 的全部灯效停止，程序退出，启动窗口会自己关闭。
-- 退出后灯光停在 YMCC 最后写下的颜色，不会自动变回 AWCC 的主题；要用 AWCC 时，请在 AWCC 里重新应用主题。
+### 星刃 A15 控制测试
 
-To exit, click **一键退出** at the top right of the page. Lights keep the last colors YMCC wrote; re-apply your theme in AWCC if needed.
+1. 在 DA15260 上退出旧版，解压新版到独立目录。接上电源，先用原厂工具恢复平衡档，停止高负载。只想查看读数时，仍可右键 YMCC 托盘图标选择「读取温度与转速」。
+2. 双击「双击启动 YMCC」，点首页「风扇控制与 G 模式」→「授权调节」并确认 Windows 授权。此时只读。请先看温度与 RPM，避免其他程序同时切档。
+3. 根据需要逐项选择「验证 G 模式」和「验证双风扇」。每项都会另行确认，确认后才短暂写入，读回后尝试恢复平衡。恢复未确认时立即在 AWCC 核对并恢复平衡。详见[验证条件](THERMAL.md#星刃-a15-现场验证)。
+4. 通过哪项，本次控制进程就开放哪项。先关闭 G 再调风扇，或先恢复自动再开 G。增强量是固件参数，请对照 RPM 查看实际变化。G 散热档在断开后保留，离开前可主动关闭。
+5. 保持电脑控制窗口打开，点首页「手机扫码」，配对后在电脑单独点「允许手机使用已验证的调节项」。手机没有验证按钮。控制进程退出后需重新验证。DA15260 已收到 G 模式和双风扇调节可用的实机反馈，手机断线重连及曲线仍待复测。
 
-首次运行会在 `app` 目录生成 `custom_config.json` 保存你的设置，该文件属于个人配置，请勿随包分享。
+## 先试试散热平衡
 
-## 安全说明 / Safety
+双击「散热平衡预览.html」，不必授权、配对或连接硬件。先选「只加风扇」，再试「安静办公」。开着「跟随档位」可让模拟风扇随性能档改变，拖动滑块则改为单独调节。
 
-- 网页服务**只监听本机** `127.0.0.1`，不对外网或局域网开放。
-  The web server listens on `127.0.0.1` only.
-- 只通过随包的 `alienrgb-cli.exe` 发送灯光颜色指令，**不控制风扇、不写 ACPI、不修改 AWCC**。
-  Sends lighting color commands only; no fan control, no ACPI writes, no AWCC changes.
-- **不读取、不修改游戏内存**；英雄联盟联动只使用官方本地对局接口，屏幕取点只读取屏幕像素。
-  Never reads or modifies game memory.
-- 需要 Windows 10 / 11 与系统自带的 Windows PowerShell 5.1。
-  Requires Windows 10/11 with the built-in Windows PowerShell 5.1.
+手机「监测 → 散热与性能」里，拖动风扇或载入个人模式时可看变化预估。图上方会概括温度、风噪和性能的取舍。推杆边的短白线标记原设置，下面显示待应用的通道数。默认拖动只改预览，点「应用风扇」并确认才会发送。开启「松手生效」后，拖动结束时提交。使用系统的“减少动态效果”设置可关闭轮廓过渡和预览风扇动画。选原厂档位后先预览，再确认切换。虚线代表原厂平衡，越向外越有利。手动增强量缺少平衡档读数时显示待测。电脑与手机的「恢复原厂平衡」会保留 CPU 温控点。图中显示的是同等负载下的趋势示意，不提供温度、噪声或帧率的定量预测。CPU、GPU 实际读数请看监测区。离线试调中可切回温度曲线。
 
-## 本地语音与外部助手控制接口 / Local voice & assistant command API
+## 只用风扇控制
 
-软件在本机提供一个本地指令接口，本机上的语音助手或外部助手可以把听到的话转成一条请求，用来切换灯效。软件本身不做语音识别。
+运行 YMCC 时，点击电脑首页顶部的风扇图标或转速即可打开「散热与性能」。看到「点击授权」时，在窗口选择「授权读取」，按提示确认即可只读监测。已授权时，窗口会直接显示读数。点温度曲线上的时间按钮切换 1 或 5 分钟。
 
-- `GET /api/voice`：返回支持的口令清单、示例说法、请求格式、安全限制和调用示例。快捷键软件列表会读取当前的 `shortcut_profiles.json`。
-- `POST /api/voice`：发送 `Content-Type: application/json`，内容为 `{"text":"切到剪映"}`（也可用 `command` 字段）。
+要更改设置，点击「授权调节」并确认 Windows 提示。若手机已获本次性能授权，电脑可复用同一控制器。G 模式、原厂档位和 CPU 温控点按机型能力开放。在确认切档前可以预览六边形，虚线代表原厂平衡。型号或范围未核实时不能修改 CPU 温控点，详见 [散热说明](THERMAL.md)。
 
-```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18751/api/voice -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes('{"text":"切到剪映"}'))
-```
+没有打开主程序时也能双击「风扇控制.cmd」独立使用，无需灯光设备、手机或网络。先看温度和实际转速，再选独立、同组或全部同步。显示的百分比分两种，滑杆控制风扇增强量，转速旁的百分比根据固件最高转速计算。没有可靠数据时显示横线。
 
-```bash
-curl -X POST http://127.0.0.1:18751/api/voice -H "Content-Type: application/json" --data-binary '{"text":"切到剪映"}'
-```
+可以命名并保存个人模式。选取只预览，点「应用风扇」并确认才开始调节。电脑与手机各自保存，模式只含各路增强量。在同一次 YMCC 运行期间两端可以同时查看、交替调节。以固件回读为准，另一端尚未提交的旧设置会失效。退出前建议点「恢复原厂自动」并核对结果。独立窗口请单独关闭。
 
-常用口令举例：「切到剪映」「剪映PR」「PR快捷键」「英雄联盟快捷键」「英雄联盟 WASD」「开启英雄联盟联动」「跟随前台软件」「彩虹波浪」「帮我换成冰蓝色」「当前什么状态」「关灯」。无法识别的口令返回 400，并提示先查看口令清单。
+### A51 16 上看功耗、调曲线
 
-The studio exposes a local command endpoint so a voice assistant or another assistant on the same computer can switch lighting by sending the recognized phrase. The studio itself does not do speech recognition.
+从电脑首页点击风扇转速，打开「散热与性能」。只想看数据，选「授权读取」。在「智能曲线 · 功耗」里，可以对照最近 60 秒的 CPU 封装和 GPU 功耗、温度以及四路转速。功耗只读，缺数据时显示横线。两项相加无法代表整机耗电。
 
-安全保障 / Security guarantees:
+选「办公」「均衡」或「游戏」试拖圆点。默认同组编辑，切到逐路编辑后点通道编号即可单独调节。「保存为我的曲线」会覆盖本机上一次保存的曲线。下次点「我的曲线」载入，仅供预览。
 
-1. **只在本机 / Local only**：服务只监听 `127.0.0.1`，局域网和外部网络无法访问；`Host` 不是本机地址的请求会被拒绝（403）。
-2. **防止网页跨站调用 / Cross-site guard**：带 `Origin` 的请求只接受本页面自身来源，其他网页来源返回 403；`POST` 必须使用 `Content-Type: application/json`，否则返回 415。本机脚本和命令行工具不带 `Origin`，可以正常调用。
-3. **只认白名单口令 / Allowlist only**：只执行预先列出的灯效口令（查看状态、关灯、快捷键预设、灯效模式、固定颜色），口令长度最多 200 个字符。
-4. **不执行系统命令 / No system commands**：口令只用来在内部对照表中查找对应灯效，不会拼接或执行任何系统命令；退出程序、保存配置、导入文件、屏幕取点都不在口令范围内。
+**首次试用请在电脑旁操作。** 仅限下方已核对的 AA16250 配置。接好电源，点「授权调节」，按提示先回原厂平衡。等温度和转速稳定，点「启用智能曲线」并确认。启用后请保持窗口打开，观察四路实际 RPM。点「停止曲线并恢复平衡」结束，核对原厂档位。此功能仍待真机动态验证，详见[保护与退出条件](THERMAL.md)。
 
-## 更新日志 / Changelog
+### A51 16 上如何确认风扇真的提速
 
-### v1.1.3（2026-12-26）
+仅限已核对的 AA16250 配置，详见[测试条件](THERMAL.md)。接好电源，等负载稳定。打开「散热与性能」，选择「授权调节」。
 
-- **首页快捷键下拉菜单**：在「光效」页顶部直接选择软件或游戏，两个下拉菜单按 12 个分类列出预设。选中后可以重新应用或退出快捷键；键帽下方显示功能名，长名称悬停时显示全称，也可以隐藏功能名。
-- **123 套快捷键预设**：保留原来的 8 套，新增游戏 57 套、软件 58 套，共 123 套。新增项附参考网址，是 Windows 默认键位的节选；版本、模式和自定义键位可能不同。只改变灯色和功能提示，不代替按键。部分游戏预设在按住修饰键时保留基础键位，有组合键的键位优先显示组合功能。
-- **快捷键与机身彩虹共存**：快捷键模式只写键盘。机身分区（触摸板、后边灯条、外星人头 logo、风扇灯）的彩虹波动启动、调速和同步时保留快捷键配色；打开键盘彩虹仍会退出快捷键。写入失败后不反复重试，再选一次当前预设可以重发。
-- **首页键盘显示**：快捷键模式下首页按实际键盘颜色绘制键帽。补齐 A51 空格和上下方向键的点选，修复点击任意键都选到最后一个键的问题。
-- **首页机身联动和机型布局**：首页点机身或分区会联动视角、高亮和调色面板；Shift + 点键帽或用下拉菜单选择键组进行多选。支持的分区可在右侧直接开关彩虹，速度共用。18 寸的数字区并入键盘图；G16 只显示键盘。原来的键区快捷涂色按钮改为「选取方式」下拉菜单，键盘预设的保存与载入收进下方的折叠栏。
-- **游戏事件整帧与提示节奏**：CS2、Dota 2 和英雄联盟共用七类节奏。闪光弹按原配置颜色亮一次后逐段变暗（默认 3 段），英雄联盟实战阵亡仍用专用动画。游戏页的「模拟特效」按当前编辑的数值播放，不改保存的配置。仅 Alienware 16 Area-51 在键盘上整帧一次提交，失败时改用原来的逐键写入；其它机型用原来的写入方式。游戏灯效不写电源键。
-- 测试：`tests/rainbow-zones.mjs` 改为读取同目录下的 `tests/rainbow-zones-ref/`，下载后可以直接运行。新增 `tests/shortcut-panel.mjs`、`tests/shortcut-coexist.ps1`、`tests/shortcut-library.ps1`、`tests/game-fx.ps1`。
+1. 选中要调的风扇，记下原始 RPM。右侧若显示「先切回平衡 · 保留选值」，点击后只恢复平衡。等读数稳定，再点「应用并验证转速」并确认。
+2. 看到「转速已验证」后观察各路 RPM。滑杆显示请求的增强量。部分固件的增强量仍回报 0，无法据此确认精确百分比。左侧「按固件回读应用」会严格核对增强量，两种验证互不重试。匹配的 AA16250 在电脑授权后，手机也可以按界面提示应用并验证转速。
+3. 保持电脑控制窗口打开。结束时点「恢复原厂平衡」，核对档位及实际转速。若 AWCC 或其他程序已切档，请先核对该程序的设置，避免两边重复切换。异常退出后若未确认恢复，请立即在原厂工具核对散热。
 
-### v1.1.2（2026-12-25）
+手动调节请留意温度，风险自担。不同机型的可用功能取决于固件，详见[兼容性与恢复说明](THERMAL.md)。
 
-- **小白启动入口**：解压后的文件夹顶层只需要双击 `双击启动 YMCC.cmd`，并附 `使用说明.html` 图示。程序文件移到 `app` 文件夹。在压缩包里直接双击时，会提示先解压。
-- **不再定时自动退出**：默认不限时运行；测试仍可使用 `-MaxMinutes`。
-- **重复双击**：已经在运行时只打开页面；先确认 127.0.0.1:18751 上回应的是 YMCC，端口被其它程序占用时给出中文提示。
-- **一键退出**：页面右上角新增「一键退出」，停止 YMCC 的灯效并退出程序，启动窗口随之关闭。
-- **退出时交还灯光**：退出时不再把整机灯光写成黑色，只熄灭适配工具点亮过的测试灯珠。
-- 页面开着而软件已停止时，页面会提示再双击「双击启动 YMCC」。
-- **彩虹波动（原版）**：「模式」页的 AWCC 原版彩虹波动可以按分区开关：键盘、触摸板、后边灯条、外星人头 logo、风扇灯，各分区单独打开或关闭。速度三档（快 / 中 / 慢，默认中）对所有打开的分区共用；「同步」让所有打开的分区同时从头开始。关掉一个分区时，它回到 YMCC 上次写下的颜色（YMCC 没写过时为黑色），其它分区继续流动。只在 Alienware 16 Area-51（键盘 0D62:2BBC、机身灯控制器 187C:0551）上显示对应分区。打开分区前先停止 YMCC 正在运行的灯效；之后 YMCC 改某个分区的颜色时，只结束那个分区的彩虹。一键退出不会改动灯光，彩虹会继续播放。
+**保留 1.x 文件夹及原来的快捷方式。** 先在 1.x 点击「一键退出」，再双击本目录下的「双击启动 YMCC.cmd」。原版仍运行时，可在新入口选择「是」打开离线交互预览，示例数值和试色不会控制真机。详见 [使用说明](使用说明.html)。
 
-### v1.1.1（2026-12-24）
+## 这一阶段的变化
 
-- **改名 / Rename**：软件由 Youmi FX（有米灯效工坊）改名为 **YMCC（有米控制中心，Youmi Command Center）**。安装包改为 `YMCC-v1.1.1-win.zip`，启动文件改为 `Start-YMCC.cmd`，适配工具导出的文件名改为 `ymcc-adapter-*.json`。只改名称和显示文字，灯效功能不变。
-  Renamed from Youmi FX to YMCC (Youmi Command Center). Name and displayed text only; lighting features are unchanged.
+- 关闭浏览器标签页后，后台留在系统托盘。双击托盘图标或重复启动可重新打开。控制页或托盘右键菜单的「一键退出」会停止后台。麦克风叠加仍随授权页面关闭。
+- 2.0 使用单独的配置和浏览器记录。首次启动可按 app/presets-from.local.txt 中的本机旧配置路径读取兼容的自定义分区和单键配色。未指定、无法读取或格式不符时沿用内置配色。不迁移设备编号、进程、麦克风授权和自动规则，不回写旧版。
+- 仅 18752 提供控制页。2.0 运行时同时保留 18751 作为切换提示，旧页面不能下发命令。新会话开启后，过期页面需刷新。请使用随附入口和默认端口，不要另起灯控脚本。
+- 首页顶栏新增设备监测。鼠标停在任一风扇灯圈上可查看温度、占用和各路转速，单击灯圈仍可调色。点顶栏读数可固定详情，按 Esc 收起。宽屏可查看采样趋势。
+- Area-51 16/18、X15/X16（R1/R2）、M16 R1、M18 R1/R2 按四风扇布局显示。两处风扇灯圈仍然只表示可调灯位。传感器按本机系统型号匹配，切换键盘预览不会切换散热设备。不同型号的实际转速通道有待逐台验证。
+- 四风扇机型会先以普通账户读取。若显示「点击授权」，点风扇打开面板再选「授权读取」。也可右键托盘中的 YMCC 图标，选择「读取温度与转速」。仅在你确认 Windows 提示后，本次会话才启用独立的只读采样程序。不同意不影响灯效。完全退出后停止采样。已在 AA16250 读到四路转速。
+- 没有 CPU 温度时顶栏会明确显示「CPU 负载」和百分数。缺失、异常或过期的读数显示「—」，0 RPM 表示采样值为零。风扇按返回顺序编号，不假设左右位置。
+- 读取采用 [AWCC WMI 文档](https://origin.kernel.org/doc/html/v6.19/wmi/devices/alienware-wmi.html)中 Thermal_Information 的表结构、传感器枚举、温度和转速查询。只读监测不会切档。调节需另行授权，实际范围见[散热说明](THERMAL.md)。隐匿模式和宏编辑器暂未开放。
 
-### v1.1.0（2026-12-23）
+## 先试什么
 
-- **舞台界面 / Stage view**：16 寸 Area-51 舞台按实机外观重做，可在「俯视」「后视」之间切换，后视可直接点选 A 面顶盖的外星人头灯区。
-  The AA16250 stage was redrawn from the real machine and can switch between top view and rear view.
-- **显卡名称动态读取 / GPU name detection**：顶栏与适配页显示本机实际显卡型号（先读 nvidia-smi，读不到再读系统显卡信息），不再固定显示 5090；此前在 G16 上会误显示为 5090。
-  The header shows the GPU actually installed instead of a hardcoded model.
-- **机型适配测试工具 / Model adapter tool**：新增「适配」页和 `机型适配工具.cmd`。可查看本机识别到的电脑型号、显卡和灯控设备列表，逐颗点亮灯珠并标记它的位置，最后导出适配文件（v1.1.1 起文件名为 `ymcc-adapter-*.json`），方便尚未适配的机型自行记录灯位。
-  A new Adapter tab lights one LED at a time and exports a JSON file describing which LED is where.
-- **本地指令接口 / Local command API**：新增本机 `GET/POST /api/voice`，本机上的语音输入或其它程序可以发送文字口令切换灯效；软件本身不做语音识别。只监听 `127.0.0.1`，详见下文。
-- **设备编号重新识别 / Device rebinding**：写灯前按 VID/PID 重新确认内置键盘和机身灯控的当前编号（最多每秒检查一次），修复插拔 USB 外设后编号重排导致灯光写错设备的问题。找不到内置键盘或机身灯控时暂停对该设备写灯，不再退回写死的 0/1 号。外接 Alienware 510K 键盘、610M 鼠标和外星人显示器的 USB 设备（187C:1020）不会被写入。
-  Before writing, the studio re-identifies the built-in keyboard and chassis controller by VID/PID, so renumbering after plugging USB peripherals no longer sends colors to the wrong device.
-- 新增回归测试 `tests/device-binding.mjs`（设备重排、外设排除、适配接口）。
-- **设备识别与写灯结果修正 / Device safety fixes**：内置键盘只认列出的 VID/PID（A51 0D62:2BBC、AA18250 0D62:6ABC、G16 7630 0D62:CCBC），机身灯控只认 AW-ELC 187C:0551，不再按名称里的 Keyboard 或 AW-ELC 猜测，普通外接 USB 键盘不会被当成内置键盘。读取设备列表失败（报错、超时、空输出、无法解析）时立即停止写灯，不沿用旧编号，读取恢复后自动重新绑定。没有写成灯的请求返回失败和中文原因，只写入一部分时会说明写入了多少颗。点「全部熄灭」或退出程序时，会一并熄灭适配工具点亮过的灯珠；熄灭失败会保留记录并报告。直接在命令行运行 `AlienFX-AA16250.ps1` 时也会先确认设备，确认不了就不写灯。
-- 新增回归测试 `tests/device-safety.mjs`。
+- 在首页核对机型。选一个分区试色，再用下拉菜单切换游戏或软件。内置 124 套快捷键配色，按键名称和可用功能随设备变化。
+- 在支持的 Area-51 16 上可以选原版分区彩虹、随播放声变化的彩虹声波，或跟随屏幕画面的灯光。先使用本机，再逐台加入外设。风扇灯只改变灯光，不调转速。
+- 测试版与 1.x 分开维护。查看[正式版下载页](https://youmidianzi.com/plugins/awcc)。
 
-### v1.0.0（2026-12-22）
+## 手机遥控（可选测试功能）
 
-- 首版：三机型灯区映射、8 套软件与游戏快捷键分色灯、英雄联盟本地接口对局联动、屏幕取点冷却与氛围光、16 寸映射包与回归测试。
+1. 启动 YMCC 2.0，点击电脑首页右上角的「手机扫码」。已有窗口会回到前台，配对保持不变。也可双击「手机遥控.cmd」，或右键托盘图标选择「手机遥控」（只读机型为「手机监测」）。只想看界面时，可直接用浏览器打开 [离线演示](app/mobile/phone.html)。演示用示例数据，不连接电脑。
+2. 手机和电脑接入同一可信局域网。电脑选择连接手机所在网络的网卡，点击「生成配对码」。该窗口只在此时开启所选私网 IPv4 的 HTTPS 18753 端口。程序不会修改防火墙，也不需要对外转发端口。请勿在公共网络上使用。
+3. 手机相机扫码，或在手机浏览器打开电脑显示的网址并输入 8 位数字。默认使用临时自签名证书，浏览器可能提示不受信任。无法确认地址和证书指纹时停止配对。不要关闭浏览器安全检查或安装陌生证书。已有受信任专用域名的环境可查看[手机 HTTPS 配置](手机HTTPS配置.md)。两端显示的四位数字一致，才在电脑点「允许连接」。
+4. 电脑可最小化窗口。关闭窗口、退出 YMCC 或在手机点「断开手机」即可断开。一次只接入一台手机。配对码 2 分钟有效，连续 5 次输错即失效。页面在前台时会刷新读数，无请求 15 分钟或开启满 8 小时自动断开。
 
-## 已知限制 / Known limitations
+手机可看 CPU、GPU 和风扇读数。已开启散热控制时，电脑和手机共用温度与转速读数。只看读数可右键电脑托盘选择「读取温度与转速」。首次打开请等几秒完成采样。点首页的温度或转速进入「监测」，在 1 分钟与 5 分钟之间切换。断线会清空当前数字并暂停操作，恢复后不重发指令。曲线仅记录本次页面收到的读数，缺测处留空。普通配对仅允许监测和灯光。手机无法操作桌面，麦克风联动需单独授权。灯效支持彩虹声波、原厂彩虹、屏幕映射、六段频谱、停止影音、笔记本分区调色和熄灯。开启原厂彩虹会点亮所有可用彩虹分区。调整播放速度只影响当前开启的分区。点击「彩虹分区」可单独切换本机支持的灯区，或同步当前开启的分区。点正在播放的灯效卡可停止联动或结束彩虹。首页设备图为灯效示意，固定色按灯区取样。影音切换沿用本次会话读取的外设选择，首次连接时如无影音联动，默认使用笔记本。手机不接收屏幕截图或音频。
 
-- 外接 USB 设备刚插拔、设备编号刚重排后的最多约 1 秒内，仍可能按旧编号写灯（编号检查最多每秒一次）。
-  For up to about 1 second right after devices are renumbered, colors may still go to the old device number.
-- 外接 Alienware 510K 键盘、610M 鼠标和外星人显示器暂不随本软件同步变色。
-  External 510K keyboard, 610M mouse and Alienware monitors are not synced.
-- 「彩虹波浪」由软件逐帧计算颜色，尚无键盘硬件自带的彩虹波动效果。
-  The rainbow wave is software-driven; there is no hardware-native rainbow wave yet.
-- Alienware 18 Area-51（AA18250）的映射来自开源社区资料，尚未在 18 寸真机逐灯核对。
-- v1.1.3 的首页快捷键、机型布局和游戏灯效在 Alienware 16 Area-51 上做过部分实机核对；18 寸和 G16 的新布局、123 套预设没有逐款在真机上轮换验证。
+**手机开关麦克风联动**　支持机型配对后，在电脑「手机遥控」点「授权麦克风联动」。在手机首页选择「彩虹声波」或「六段频谱」，打开「麦克风联动」并确认。系统播放声与电脑内置麦克风同时参与，关闭后保留系统播放声。手机不采音，授权和音频均不保存。不会改变 Windows 默认输入、音量或静音。若已在电脑网页开启，请先在原页面关闭。
 
-## 文件说明 / Files
+授权只对当次连接生效，独立于性能调节权限。在电脑上可随时撤销。断开连接时释放本次手机开启的麦克风，意外退出或手机停止刷新约 15 秒后自动停止叠加。切换灯效或联动范围会先提示停止叠加，重连不自动开启。
 
-| 文件 File | 说明 Description |
-| :--- | :--- |
-| `双击启动 YMCC.cmd` | 启动入口，双击即可 / Main launcher |
-| `使用说明.html` | 图示说明 / Picture guide |
-| `app/Start-YMCC.cmd` | 旧启动脚本，功能相同 / Legacy launcher |
-| `app/机型适配工具.cmd` | 启动本软件并直接打开「适配」页 / Opens the Adapter tab |
-| `app/AlienFX-Studio.ps1` | 本地网页服务与灯效引擎 / Local web server and lighting engine |
-| `app/AlienFX-AA16250.ps1` | 底层点灯封装（三机型）/ Low-level lighting wrapper (three models) |
-| `app/studio_ui.html` | 网页界面 / Web UI |
-| `app/shortcut_profiles.json` | 123 套快捷键分色灯预设 / Shortcut presets |
-| `app/aa16250_zones.json` | 16 寸灯区映射 / AA16250 zone map |
-| `app/alienrgb-cli.exe` | 来自 T-Troll/alienfx-tools 的底层控制程序 / CLI from T-Troll/alienfx-tools |
-| `app/mappings/` | AA16250 开源映射包（CSV / JSON）/ AA16250 mapping pack |
-| `app/tests/rainbow-zones-ref/` | 分区彩虹测试用的参考报文 / Reference packets for the zone rainbow test |
-| `app/tests/studio-regression.mjs` | 回归测试（Windows + Node 18+）/ Regression tests |
-| `app/tests/device-binding.mjs` | 设备编号重排与适配接口测试（Windows + Node 18+）/ Device rebinding tests |
-| `app/tests/device-safety.mjs` | 设备识别、读取失败、写灯结果与适配灯珠清理测试（Windows + Node 18+）/ Device safety tests |
-| `LICENSE` / `THIRD_PARTY_NOTICES.md` | 许可证与第三方声明 / License and third-party notices |
+「联动范围」按需读取可用设备。内置键盘始终参与，可勾选机身和已经识别且适配的 AW510K、AW610M、AW620M、AW520H，切换彩虹声波、六段频谱或屏幕映射。未应用就关闭不会改变灯效。播放原厂彩虹时从设备名进入联动范围。设备状态变化或等待超过一分钟时，请重新打开范围面板。只读机型不会开放这些操作。
 
-## 致谢 / Credits
+### 手机调节散热与性能（实验功能）
 
-- 底层灯光控制程序 `alienrgb-cli.exe`（v10.2.1）来自开源项目 [T-Troll/alienfx-tools](https://github.com/T-Troll/alienfx-tools)（MIT 许可证），Alienware 18 Area-51 映射参考了该项目社区资料。感谢原作者。
-  `alienrgb-cli.exe` comes from [T-Troll/alienfx-tools](https://github.com/T-Troll/alienfx-tools) (MIT). See `THIRD_PARTY_NOTICES.md`.
-- 发布 / Published by **有米电子 · [youmidianzi.com](https://youmidianzi.com)** · GitHub [@youmidianzi](https://github.com/youmidianzi)
+双击「检查散热兼容性.cmd」可以单独查询固件功能。此检查不连接手机、不写设置，Windows 可能请求管理员授权。
 
-## 许可证 / License
+配对后，在电脑的「手机遥控」窗口点「允许这部手机调节散热与性能」。电脑已连接风扇时无需重复确认 Windows 弹窗。手机首页可直接查看当前档位和 CPU 温控点，点档位先看取舍再确认，支持 G 散热档时会出现开关。点「调节」进入本机的风扇与温控页，也可从「监测 → 散热与性能」进入。个人风扇预设仅保存在当前浏览器，切换域名后需重新保存。离线试调移至右上角「更多」，模拟操作不发送到电脑。点风扇卡片可选中对应通道。允许的控制项取决于实际型号、固件表和当前状态。未通过硬件写入实测，请先阅读 [兼容性与恢复说明](THERMAL.md)。
 
-MIT License，见 `LICENSE`。第三方组件见 `THIRD_PARTY_NOTICES.md`。
+- G 开关控制固件的 G 散热档。启用前的普通档位可读时，关闭 G 恢复原档，否则回平衡。Game Shift 标志单独读取。
+- 可逐路调节，按 CPU 或 GPU 联调，或全部同步。固件未明确归属的风扇不会并入 CPU 或 GPU 组。默认点「应用风扇」并确认后才会发送。手机支持可选的「松手生效」，仅在有有效的 CPU、GPU、转速与增强量读数时显示。开启时会确认一次，并从电脑的当前设置开始。拖动按 1% 预览，松手只发送最后一组。点一下、取消拖动、加载预设不会自动发送。离开监测页、切到后台或回读失败后需重新开启。关闭该开关仅恢复手动应用，点「恢复自动」才交还原厂。手机停止刷新约 20 秒、撤销授权或断开时，会尝试将本次手动增强交还原厂档。若其他软件已接管，不反复覆盖。
+- CPU 温控点按本机固件提供的范围显示，直接选择温度。设得越低，处理器越早降速控温，持续性能可能下降。档位和温控点在断开后保留。调节前记下原值，避免同时用 AWCC 或其他程序写入。
+
+### 离线试调
+
+在「监测」点「离线试调」。四路风扇推杆、自动调速、性能档、CPU 温控点和 GPU 温度目标仅用于模拟 A51 游戏负载。模型使用 290HX Plus 的 105°C 和 GPU 87°C 作为离线示例上限。实际控制从本机固件读取范围，温控点写入还须核实处理器型号。模拟预设保存在当前浏览器对应的地址下。更换电脑的局域网 IP、浏览器或清除浏览数据后可能找不到原预设。按左上角返回或点底部「监测」可回到真机读数。
+
+遥控窗口使用 Windows PowerShell 5.1 和系统自带的 .NET Framework 组件，普通配对不需要管理员权限。固件控制只在电脑授权后启动独立的本地进程。开发测试时，运行 `node app/mobile/test.mjs` 验证随机回环端口上的配对与模拟灯效。运行 `node app/mobile/browser-check.mjs` 使用独立的无头 Edge 验证手机页面和模拟请求。运行 `powershell.exe -NoProfile -File app/mobile/Start-Remote.ps1 -CheckOnly` 检查本地窗口，不会生成配对码。
+
+## 设备边界
+
+| 设备 | 适配情况 |
+| --- | --- |
+| Alienware 16 Area-51 · AA16250 | 主要测试机型。机身与键盘的可控灯位数按实际配置显示。五分区原版彩虹、影音联动以此机型为准。 |
+| Alienware 18 Area-51 · AA18250 | 实验性映射，仅完成模拟检查。触摸板灯位、键盘版本和实际灯效待实机验证。18 寸原厂彩虹暂未开放。 |
+| Dell G16 7630 | 按实际识别结果开放对应的键盘灯效。 |
+| AW510K、AW610M | 支持键盘单键、鼠标整鼠同色等功能。 |
+| AW620M、AW520H | 实验支持。需要 PowerShell 7.6 或更高的 7.x 版本、.NET 10 或更高版本及通过检查的本机 AWCC 组件。优先查找标准安装，也支持在 app/aw620-host.local.txt 指定通过签名校验的本机 PowerShell 路径。组件版本不符时可能只能识别。AW520H 写灯仍待实机确认。 |
+| 其他机型 | 查阅 [社区键位表](app/mappings/community-keyboards.md)。预览不代表通过真机写灯验证。 |
+
+## 使用和隐私
+
+使用 Windows PowerShell 5.1 和现代浏览器。控制台默认在本机 http://127.0.0.1:18752/ 打开。请勿将端口对外转发。只从可信来源下载，保留整个 app 目录。
+音乐默认分析系统播放声。内置麦克风叠加默认关闭，由你在页面手动开启。屏幕映射在本机采样屏幕颜色。部分设备图会从第三方网站加载，浏览器语音识别可能使用在线服务。
+建议一次只用一个软件控制同一组灯。退出软件后硬件灯效可能继续播放，可在 AWCC 重新应用主题。若要回退，在测试版选择「一键退出」，重新打开保留的旧版目录。不要把旧机器的配置直接复制到另一机型。
+反馈请附型号、连接方式、复现步骤以及预期和实际表现。请先隐去个人路径和序列号。反馈时请注明 VERSION.txt 中的完整测试版号。
+
+## 许可和品牌
+
+Copyright (c) 2026 Youmi Electronics / youmidianzi.com
+
+YMCC 源码按 [MIT](LICENSE) 许可提供，含不担保条款。第三方软件、资料与商标见 [第三方声明](THIRD_PARTY_NOTICES.md)。本项目为独立第三方工具，非 Dell 或 Alienware 官方产品，与 AWCC 无隶属关系。
+YMCC is an independent Windows lighting utility. See LICENSE and THIRD_PARTY_NOTICES.md for licensing and attribution.

@@ -168,6 +168,16 @@
       "id": "system",
       "name": "地图 / 信息",
       "color": "#4CB8FF"
+    },
+    {
+      "id": "parry",
+      "name": "卸势",
+      "color": "#FFE000"
+    },
+    {
+      "id": "mysticAlt",
+      "name": "奇术第二组",
+      "color": "#FF38BC"
     }
   ],
   "apps": [
@@ -13831,6 +13841,178 @@
           ]
         }
       ]
+    },
+    {
+      "id": "yysls",
+      "name": "燕云十六声",
+      "variant": "国服 PC · 默认键鼠",
+      "category": "角色扮演与动作",
+      "order": 124,
+      "source": "https://www.gamersky.com/handbook/202412/1864659.shtml",
+      "note": "Alt + 1～4 使用奇术 5～8。A51 16 开启彩虹声波后，动作键保持分色，其他键随音乐流动。改键后以游戏设置为准。",
+      "single": [
+        {
+          "key": "W",
+          "label": "前进",
+          "group": "move"
+        },
+        {
+          "key": "A",
+          "label": "左移",
+          "group": "move"
+        },
+        {
+          "key": "S",
+          "label": "后退",
+          "group": "move"
+        },
+        {
+          "key": "D",
+          "label": "右移",
+          "group": "move"
+        },
+        {
+          "key": "Shift",
+          "label": "闪避/疾跑",
+          "group": "move"
+        },
+        {
+          "key": "Space",
+          "label": "跳跃",
+          "group": "move"
+        },
+        {
+          "key": "Q",
+          "label": "武学技",
+          "group": "combat"
+        },
+        {
+          "key": "E",
+          "label": "卸势",
+          "group": "parry"
+        },
+        {
+          "key": "R",
+          "label": "重击",
+          "group": "combat"
+        },
+        {
+          "key": "~",
+          "label": "特殊技",
+          "group": "combat"
+        },
+        {
+          "key": "Tab",
+          "label": "易武技",
+          "group": "combat"
+        },
+        {
+          "key": "F",
+          "label": "交互/处决",
+          "group": "use"
+        },
+        {
+          "key": "X",
+          "label": "使用道具",
+          "group": "use"
+        },
+        {
+          "key": "Alt",
+          "label": "切换奇术",
+          "group": "ability"
+        },
+        {
+          "key": "1",
+          "label": "奇术1",
+          "group": "ability"
+        },
+        {
+          "key": "2",
+          "label": "奇术2",
+          "group": "ability"
+        },
+        {
+          "key": "3",
+          "label": "奇术3",
+          "group": "ability"
+        },
+        {
+          "key": "4",
+          "label": "奇术4",
+          "group": "ability"
+        },
+        {
+          "key": "V",
+          "label": "听风辨位",
+          "group": "system"
+        },
+        {
+          "key": "H",
+          "label": "坐骑",
+          "group": "system"
+        },
+        {
+          "key": "M",
+          "label": "地图",
+          "group": "system"
+        },
+        {
+          "key": "B",
+          "label": "背包",
+          "group": "system"
+        },
+        {
+          "key": "P",
+          "label": "表情动作",
+          "group": "social"
+        },
+        {
+          "key": "Ctrl",
+          "label": "呼出鼠标",
+          "group": "system"
+        },
+        {
+          "key": "Esc",
+          "label": "菜单/退出",
+          "group": "system"
+        }
+      ],
+      "combos": [
+        {
+          "key": "1",
+          "label": "奇术5",
+          "group": "mysticAlt",
+          "mods": [
+            "alt"
+          ]
+        },
+        {
+          "key": "2",
+          "label": "奇术6",
+          "group": "mysticAlt",
+          "mods": [
+            "alt"
+          ]
+        },
+        {
+          "key": "3",
+          "label": "奇术7",
+          "group": "mysticAlt",
+          "mods": [
+            "alt"
+          ]
+        },
+        {
+          "key": "4",
+          "label": "奇术8",
+          "group": "mysticAlt",
+          "mods": [
+            "alt"
+          ]
+        }
+      ],
+      "keepSingle": true,
+      "waveOverlay": true
     }
   ]
 }

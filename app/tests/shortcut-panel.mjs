@@ -85,6 +85,30 @@ await ctx.scChoose('');
 assert.equal(cap(42).description,'');
 assert.equal(controls.homeShortcut.value,'');
 console.log('PASS '+apps.length+' 套下拉预设、功能名、组合键、隐藏和退出');
+const yysls=apps.find(a=>a.id==='yysls');
+assert.ok(yysls.keepSingle&&yysls.waveOverlay);
+ctx.studioStatus={mode:'music',modeInfo:{app:'yysls',layer:'single',variant:'waveform',waveOverlay:true}};
+ctx.scData.currentApp='yysls';
+ctx.scData.layers={single:{legend:[{ids:[44],...yysls.single.find(k=>k.key==='E')}]},
+  alt:{legend:[{ids:[21],...yysls.combos.find(k=>k.key==='1')}]}};
+ctx.renderHomeShortcuts();
+assert.equal(controls.homeShortcut.value,'yysls');
+assert.equal(controls.homeLayer.textContent,'声波叠加');
+assert.equal(cap(44).action.textContent,'卸势');
+ctx.studioStatus.modeInfo.layer='alt';
+ctx.renderHomeShortcuts();
+assert.equal(cap(21).action.textContent,'奇术5');
+const normalApply=ctx.scApply;
+let solo;
+ctx.scApply=async (id,action)=>{solo=[id,action]};
+await ctx.stopMediaEffect();
+assert.deepEqual(solo,['yysls','solo']);
+ctx.scApply=normalApply;
+ctx.studioStatus.modeInfo={variant:'waveform'};
+ctx.renderHomeShortcuts();
+assert.equal(controls.homeShortcut.value,'');
+assert.equal(cap(21).action.textContent,'');
+console.log('PASS 燕云声波叠加、首页标签、独立停止');
 if(process.argv.includes('--frame')){
   const {frame,expected}=JSON.parse(readFileSync(0,'utf8').replace(/^\uFEFF/,''));
   ctx.studioStatus.mode='shortcuts';
@@ -101,9 +125,9 @@ if(process.argv.includes('--frame')){
 // 根据服务端映射核对逐键灯号和每个键帽的边界。
 const backend=readFileSync(new URL('../AlienFX-Studio.ps1',import.meta.url),'utf8');
 const wideIds=backend.match(/AA18KeyIds = @\(([^)]+)\)/)[1].split(',').map(Number);
-for(const profile of ['aa18250','g16_7630','a51']){
+for(const profile of ['aa18250','g16_7630','a51','a51Cherry']){
   const device=vm.createContext({svgEl,bindZoneHit(){},keyNodes:[],deck:{},rowH:[30,36,36,36,36,38],
-    startX:94,startY:241,rowGap:4,U:45.75,GAP:3.8,hwInfo:{device_profile:profile}});
+    startX:94,startY:241,rowGap:4,U:45.75,GAP:3.8,hwInfo:profile==='a51Cherry'?{device_profile:'a51',visible_keys:84}:{device_profile:profile}});
   vm.runInContext(part('var ZONES =','var SWATCHES')+part('var CHASSIS_ZONES','function applyHardwareProfile')+
     part('var KEY_IDS =','function togglePerKey')+part('var ROWS =','// ---------- 3. FULL-SURFACE'),device);
   const zones=device.zonesForHardware({has_chassis:profile!=='g16_7630',keyboard_leds:88});
@@ -116,6 +140,7 @@ for(const profile of ['aa18250','g16_7630','a51']){
     assert.ok(!zones.some(z=>device.CHASSIS_ZONES.includes(z[0])));
   }
   if(profile==='a51') assert.ok(ids.includes(107) && !ids.includes(119));
+  if(profile==='a51Cherry') assert.ok(!ids.includes(107)&&ids.length===84);
   const boxes=nodes.map(({body:b})=>[+b.x,+b.y,+b.x + +b.width,+b.y + +b.height]);
   boxes.forEach(([x,y,r,b],i)=>{
     assert.ok(x>=88 && r<=832 && y>=234 && b<=480,profile+' '+[x,y,r,b]);

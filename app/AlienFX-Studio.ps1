@@ -1,7 +1,7 @@
 ﻿# AlienFX-Studio.ps1
 # A51 (Alienware 16 Area-51 AA16250) 自定义灯效控制台：本地网页 + 多模式引擎 + 多游戏接口 + 本地触发
-# 只监听 http://127.0.0.1:18751/ ；只用 alienrgb-cli.exe 发颜色指令，不涉及风扇 / ACPI / AWCC。
-# 单线程主循环：HTTP 请求与后台模式轮流执行，所有 alienrgb-cli 调用天然串行，不会互相冲突。
+# 本机回环服务。内置与外设按型号路由，AW620M 与 AW520H 使用已安装的戴尔灯效组件临时播放。
+# 620M / 520H 按型号隔离。手动效果用一次性任务，影音联动每台设备仅一个进程和一个在途颜色。
 #
 # 用法：
 #   .\AlienFX-Studio.ps1                 启动服务
@@ -11,16 +11,28 @@
 
 [CmdletBinding()]
 param(
-    [int]$Port = 18751,
+    [int]$Port = 18752,
+    [switch]$Adapter,
+    [switch]$Tray,
     [switch]$NoBrowser,
     [double]$MaxMinutes = 0,
     [ValidateSet('', 'a51', 'aa18250', 'g16_7630')][string]$ProfileOverride = '',
-    [switch]$DetectOnly
+    [switch]$DetectOnly,
+    [switch]$TrayOnly
 )
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 if (-not $here) { $here = (Get-Location).Path }
+. (Join-Path $here 'YMCC-Runtime.ps1')
+. (Join-Path $here 'YMCC-Models.ps1')
+$listener = $null
+$trayHost = $null
+if (!$DetectOnly) {
+    try { $listener = Open-YmccListener $Port }
+    catch { Write-Host "YMCC 2.0 未启动，请先退出旧版或检查端口。$_"; exit 3 }
+}
+try {
 . (Join-Path $here 'AlienFX-AA16250.ps1') -AsLibrary
 
 $ConfigFile  = Join-Path $here 'custom_config.json'
@@ -49,6 +61,33 @@ $AllLights = $ZoneLights['all']
 # 真正下发时由 AlienFX-AA16250.ps1 的 Invoke-AA16250Lights 映射到识别到的设备号。
 $script:HwProfile = [ordered]@{ profile = 'a51'; label = 'Alienware 16 Area-51'; kbd_dev = 1; chassis_dev = 0; has_chassis = $true; has_touchpad = $true; detected = $false; status = '' }
 
+# 社区键盘走独立手动入口，不参与 A51 自动模式。编号来自 AlienFX Tools devices.csv。
+function Read-CommunityKeyboards([string]$file) {
+    $out = @{}
+    foreach ($entry in (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json)) {
+        if ($entry.id -eq 'aw410k') {
+            if ($entry.vid -ne 1266 -or $entry.pid -ne 6504) { throw 'AW410K 编号错误' }
+        } elseif ($entry.vid -ne 3426 -or $entry.pid -notin @(2588,6684,43696,53936,53937,10780,47792,43697) -or $entry.id -ne "darfon$($entry.pid)") { throw '键盘编号错误' }
+        $map=@{}; $ids=@()
+        foreach ($row in $entry.rows) {
+            foreach ($cap in $row) {
+                $name = [string]$cap.name
+                foreach ($n in $cap.ids) {
+                    if ($n -notin (0..181) -or $ids -contains $n) { throw '灯位表错误' }
+                    $ids += [int]$n
+                }
+                $map[$name] = [int[]]$cap.ids
+            }
+        }
+        if ($ids.Count -lt 80 -or !$map.ContainsKey('W')) { throw '键位表不完整' }
+        $out[$entry.id]=@{ data=$entry; map=$map; ids=$ids }
+    }
+    return $out
+}
+$script:Community=@{}
+try { $script:Community=Read-CommunityKeyboards (Join-Path $here 'mappings\community-keyboards.json') }
+catch { Write-StudioLog "社区键盘映射不可用：$_" }
+
 function Get-HardwareDeviceList([string]$statusText) {
     $devs = @()
     foreach ($line in ([string]$statusText -split "`r?`n")) {
@@ -59,14 +98,28 @@ function Get-HardwareDeviceList([string]$statusText) {
     return ,@($devs)
 }
 
-# 外接外星人外设：本软件不控制它们，任何自动写灯路径都不发给它们（不是在 Windows 里禁用设备）
+# 自动写灯及灯位探测排除外设，仅独立外设接口可按型号手动设置。
 function Test-ExternalPeripheral($d) {
     if ($null -eq $d) { return $false }
+    if ([int]$d.Vid -eq 1266 -and [int]$d.Pid -eq 6504) { return $true }
     if ([int]$d.Vid -eq 1266 -and [int]$d.Pid -eq 6192) { return $true }    # Alienware 510K
     if ([int]$d.Vid -eq 1121 -and [int]$d.Pid -eq 20160) { return $true }   # Alienware 610M
     if ([int]$d.Vid -eq 6268 -and [int]$d.Pid -eq 4128) { return $true }    # 外星人显示器的 USB HID（VID 187C / PID 1020，2026-12-23 插入时实测）
-    if ([string]$d.Name -match '510K|610M') { return $true }
+    if ([int]$d.Vid -eq 16700 -and [int]$d.Pid -eq 42265) { return $true }
+    if ([int]$d.Vid -eq 1121 -and [int]$d.Pid -eq 20125) { return $true }
+    if ([int]$d.Vid -eq 16700 -and [int]$d.Pid -eq 12333) { return $true }
+    if ([string]$d.Name -match '510K|610M|520H|620M') { return $true }
     return $false
+}
+
+function Test-M16Keyboard([string]$text){
+    if(!$script:Community['darfon53936']){return $false}
+    $devices=Get-HardwareDeviceList $text
+    $found=@($devices | Where-Object {$_.Vid -eq 3426 -and $_.Pid -eq 53936})
+    if($found.Count -ne 1){return $false}
+    $idx=$found[0].Index
+    if(@($devices | Where-Object Index -eq $idx).Count -ne 1){return $false}
+    return $text -match "(?m)^\s*Device #$idx\s+-[^\r\n]*,\s*APIv5\s*,"
 }
 
 # 机型自动识别：内置键盘与机身只认下面列出的 VID/PID，不按设备名称猜测（外接 USB 键盘名称里也常有 Keyboard）。
@@ -74,6 +127,11 @@ function Test-ExternalPeripheral($d) {
 #   内置键盘：A51 0D62:2BBC（3426:11196）、AA18250 0D62:6ABC（3426:27324）、G16 7630 0D62:CCBC（3426:52412）
 #   机身 AW-ELC：187C:0551（6268:1361）
 function Resolve-HardwareProfile([string]$statusText) {
+    if($script:IsM16R1){
+        # Never use an Area-51 chassis or lighting fallback on an m16.
+        $present=Test-M16Keyboard $statusText
+        return [ordered]@{profile='community';label='Alienware m16 R1';kbd_dev=-1;chassis_dev=-1;has_chassis=$false;has_touchpad=$false;detected=$present;status=$statusText}
+    }
     $devs = @(Get-HardwareDeviceList $statusText | ForEach-Object { $_ })
     $usable = @($devs | Where-Object { -not (Test-ExternalPeripheral $_) })
     $aa18 = @($usable | Where-Object { $_.Vid -eq 3426 -and $_.Pid -eq 27324 })
@@ -82,11 +140,22 @@ function Resolve-HardwareProfile([string]$statusText) {
     $chassis = @($usable | Where-Object { $_.Vid -eq 6268 -and $_.Pid -eq 1361 })
     $cDev = if ($chassis.Count -gt 0) { [int]$chassis[0].Index } else { -1 }
     $txt = ([string]$statusText).Trim()
-    if ($aa18.Count -gt 0) {
-        return [ordered]@{ profile = 'aa18250'; label = 'Alienware 18 Area-51 (AA18250)'; kbd_dev = [int]$aa18[0].Index; chassis_dev = $cDev; has_chassis = $true; has_touchpad = $true; detected = $true; status = $txt }
+    # 16 和 18 寸共用 187C:0551。键盘未枚举时，不能用 16 寸灯位代替 18 寸。
+    if ($aa18.Count -gt 0 -or $script:IsAA18250) {
+        $wideKbd = if ($aa18.Count -eq 1) { [int]$aa18[0].Index } else { -1 }
+        $wideBody = if ($chassis.Count -eq 1) { [int]$chassis[0].Index } else { -1 }
+        return [ordered]@{ profile = 'aa18250'; label = 'Alienware 18 Area-51 (AA18250)'; kbd_dev = $wideKbd; chassis_dev = $wideBody; has_chassis = $true; has_touchpad = $true; detected = ($wideKbd -ge 0 -or $wideBody -ge 0); status = $txt }
     }
     if ($g16.Count -gt 0 -and $chassis.Count -eq 0) {
         return [ordered]@{ profile = 'g16_7630'; label = 'Dell G16 7630 (单键机械)'; kbd_dev = [int]$g16[0].Index; chassis_dev = -1; has_chassis = $false; has_touchpad = $false; detected = $true; status = $txt }
+    }
+    if (!$a51.Count) {
+        foreach ($dev in $usable) {
+            if ($dev.Vid -ne 3426 -or $dev.Pid -notin @(2588,6684,43696,53936,53937,10780,47792,43697,51900,55996,14144)) { continue }
+            $item=if ($script:Community) { $script:Community["darfon$($dev.Pid)"] }
+            $label=if($item){$item.data.label}else{'未适配的键盘'}
+            return [ordered]@{profile='community'; label=$label; kbd_dev=-1; chassis_dev=-1; has_chassis=$false; has_touchpad=$false; detected=$true; status=$txt}
+        }
     }
     $kbdDev = if ($a51.Count -gt 0) { [int]$a51[0].Index } else { -1 }
     return [ordered]@{ profile = 'a51'; label = 'Alienware 16 Area-51'; kbd_dev = $kbdDev; chassis_dev = $cDev; has_chassis = $true; has_touchpad = $true; detected = ($kbdDev -ge 0 -or $cDev -ge 0); status = $txt }
@@ -111,8 +180,9 @@ $script:DeviceReadOk = $false
 $script:DeviceReadError = ''
 
 # 读取 alienrgb-cli status。返回 @{ Ok; Text; Error }。超过 DeviceReadTimeoutMs 视为超时并结束该次读取进程。
-function Read-HardwareStatus {
+function Read-HardwareStatus([int]$TimeoutMs=$script:DeviceReadTimeoutMs) {
     $res = @{ Ok = $false; Text = ''; Error = '' }
+    $p = $null
     $cli = [string]$script:AA16250Cli
     if (-not $cli -or -not (Test-Path -LiteralPath $cli)) { $res.Error = '找不到灯控程序 alienrgb-cli'; return $res }
     try {
@@ -133,7 +203,7 @@ function Read-HardwareStatus {
         $p = [System.Diagnostics.Process]::Start($psi)
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit([int]$script:DeviceReadTimeoutMs)) {
+        if (-not $p.WaitForExit($TimeoutMs)) {
             try { $p.Kill() } catch {}
             try { [void]$p.WaitForExit(2000) } catch {}
             $res.Error = '读取设备列表超时'
@@ -150,7 +220,7 @@ function Read-HardwareStatus {
     } catch {
         $res.Error = "读取设备列表失败（$($_.Exception.Message)）"
         return $res
-    }
+    } finally { if($p -is [Diagnostics.Process]){$p.Dispose()} }
 }
 
 function Get-HardwareStatusText {
@@ -191,12 +261,21 @@ function New-ZoneLightList([int]$dev, [int[]]$ids) {
     return ,$al
 }
 
-$script:StartupRead = Read-HardwareStatus
+$localComputer=Get-YmccLocalComputer
+$script:Platform=Resolve-YmccPlatform $localComputer
+$script:IsAA18250=($script:Platform.code -eq 'AA18250' -and $script:Platform.match -eq 'exact')
+$script:IsM16R1=Test-YmccM16R1 $localComputer
+$script:StartupRead = if($script:Platform.limited){@{Ok=$false;Error='只读机型'}}else{Read-HardwareStatus}
 $script:HwProfile = Resolve-HardwareProfile $(if ($script:StartupRead.Ok) { [string]$script:StartupRead.Text } else { '' })
 if ($ProfileOverride -in @('a51', 'aa18250', 'g16_7630')) {
     if ($ProfileOverride -eq 'g16_7630') { $script:HwProfile = [ordered]@{ profile = 'g16_7630'; label = 'Dell G16 7630 (单键机械)'; kbd_dev = 0; chassis_dev = -1; has_chassis = $false; has_touchpad = $false; detected = $false; status = 'override' } }
     elseif ($ProfileOverride -eq 'aa18250') { $script:HwProfile = [ordered]@{ profile = 'aa18250'; label = 'Alienware 18 Area-51 (AA18250)'; kbd_dev = 1; chassis_dev = 0; has_chassis = $true; has_touchpad = $true; detected = $false; status = 'override' } }
     else { $script:HwProfile = [ordered]@{ profile = 'a51'; label = 'Alienware 16 Area-51'; kbd_dev = 1; chassis_dev = 0; has_chassis = $true; has_touchpad = $true; detected = $false; status = 'override' } }
+}
+if($script:Platform.limited){
+    $UiFile=Join-Path $here 'mobile\phone.html'
+    $script:HwProfile=@{profile='monitor';label=$script:Platform.label;kbd_dev=-1;chassis_dev=-1;has_chassis=$false;has_touchpad=$false;detected=$false;status=''}
+    $script:PowerModule=Join-Path $here 'YMCC-Models.ps1'
 }
 $script:DeviceProfileId = [string]$script:HwProfile.profile
 $script:KbdDev = [int]$script:HwProfile.kbd_dev
@@ -205,7 +284,7 @@ $script:HasChassis = [bool]$script:HwProfile.has_chassis
 $script:HasTouchpad = [bool]$script:HwProfile.has_touchpad
 $script:AA16250KbdDev = $script:KbdDev
 $script:AA16250ChassisDev = [int]$script:ChassisDev   # 机身缺失时为 -1，下发时跳过机身灯，不退回 0
-$script:DeviceBindLocked = ($ProfileOverride -in @('a51', 'aa18250', 'g16_7630'))   # 测试用强制机型：不按实时设备表重新绑定
+$script:DeviceBindLocked = $script:Platform.limited -or ($ProfileOverride -in @('a51', 'aa18250', 'g16_7630'))   # 测试用强制机型：不按实时设备表重新绑定
 $script:DeviceCheckClock = [Diagnostics.Stopwatch]::StartNew()
 $script:DeviceCheckIntervalMs = 1000
 $script:DeviceChecks = 0
@@ -221,11 +300,16 @@ if (-not $script:DeviceBindLocked -and -not $script:StartupRead.Ok) {
 
 # 运行中重新绑定设备号：外接 510K / 610M / 显示器 USB 线插拔会让 alienrgb-cli 的设备编号重排。
 # 写灯前调用；最多每 DeviceCheckIntervalMs 毫秒读一次 status，不会每帧都跑。返回 $true 表示编号有变化。
-function Update-DeviceBinding([switch]$Force) {
+function Update-DeviceBinding([switch]$Force, $Scan=$null) {
     if ($script:DeviceBindLocked) { return $false }
-    if (-not $Force -and $script:DeviceCheckClock.ElapsedMilliseconds -lt $script:DeviceCheckIntervalMs) { return $false }
+    if ($null -ne $Scan) {
+        $rd=$Scan
+    }else{
+        if (-not $Force -and $script:DeviceCheckClock.ElapsedMilliseconds -lt $script:DeviceCheckIntervalMs) { return $false }
+        if($script:Mode -eq 'music'){$rd=Read-HardwareStatus -TimeoutMs 1200}
+        else{$rd=Read-HardwareStatus}
+    }
     $script:DeviceCheckClock.Restart()
-    $rd = Read-HardwareStatus
     if (-not $rd.Ok) {
         # 读取失败：绑定立即失效，绝不沿用旧编号；之后读取成功会自动重新绑定
         $script:DeviceReadOk = $false
@@ -248,9 +332,10 @@ function Update-DeviceBinding([switch]$Force) {
     $script:DeviceReadError = ''
     $script:DeviceChecks++
     $hw = Resolve-HardwareProfile $txt
+    if($script:IsM16R1){$script:HwProfile.detected=$hw.detected}
     $newK = [int]$hw.kbd_dev
     if ([string]$hw.profile -ne [string]$script:DeviceProfileId) { $newK = -1 }   # 内置键盘型号对不上当前机型：不写键盘
-    $newC = if ($script:DeviceProfileId -eq 'g16_7630') { -1 } else { [int]$hw.chassis_dev }
+    $newC = if ($script:DeviceProfileId -in 'g16_7630','community' -or $hw.profile -ne $script:DeviceProfileId) { -1 } else { [int]$hw.chassis_dev }
     $oldK = [int]$script:KbdDev; $oldC = [int]$script:ChassisDev
     if ($newK -eq $oldK -and $newC -eq $oldC) { return $false }
     $script:KbdDev = $newK
@@ -363,7 +448,7 @@ function Add-WriteReason([string]$why) { if ($why -and -not $script:WriteReport.
 function Test-TargetsAvailable {
     [void](Update-DeviceBinding)
     $kMissing = [int]$script:KbdDev -lt 0
-    $cMissing = $script:Mode -ne 'shortcuts' -and $script:HasChassis -and [int]$script:AA16250ChassisDev -lt 0
+    $cMissing = ($script:Mode -notin 'shortcuts','music','ambilight' -or $script:ModeState.links.body -or ($script:Mode -eq 'ambilight' -and !$script:ModeState.cinema)) -and $script:HasChassis -and [int]$script:AA16250ChassisDev -lt 0
     if (-not $script:DeviceReadOk -or ($kMissing -and (-not $script:HasChassis -or $cMissing))) { Register-WriteOutcome 0 0 1 }
     elseif ($kMissing -or $cMissing) { Register-WriteOutcome 0 0 1 }
 }
@@ -418,6 +503,7 @@ function Invoke-GameLights($items, $play, [bool]$clear) {
         if ($it[0] -eq 1) { [void]$keys.Add($it) } else { [void]$other.Add($it) }
     }
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    if(!$keys.Count -and $other.Count -and $play.strictFrame){return Invoke-AA16250Lights -Items $other -Tag 'music-body'}
     if ($keys.Count -and !$play.fallback -and $script:DeviceProfileId -eq 'a51' -and
         !$script:DryRun -and !$script:DeviceBindLocked -and $script:KbdDev -ge 0 -and
         $script:AA16250Cli -like '*.exe' -and !$script:RainbowOn['keyboard']) {
@@ -436,12 +522,18 @@ function Invoke-GameLights($items, $play, [bool]$clear) {
                 }
                 $script:AA16250KbdGlobalCleared = $true
             }
-            foreach ($packet in $packets) {
-                if (!(Send-RainbowReport $dev.Path $packet)) { throw '整帧发送失败' }
+            if ($play.strictFrame -and !(Get-RainbowTestHid)) {
+                # One handle for all validated packets of this frame, released before returning.
+                if (![YmccRainbowHid]::SendKeyFrame($dev.Path,[byte[][]]$packets)) {throw '整帧发送失败'}
+            } else {
+                foreach ($packet in $packets) {
+                    if (!(Send-RainbowReport $dev.Path $packet)) { throw '整帧发送失败' }
+                }
             }
             if (!$play.started) { Write-StudioLog ("[游戏] 键盘整帧提交：{0} 灯，{1} 个颜色包，1 次提交" -f $keys.Count, ($packets.Count-4)) }
             $play.started = $true
         } catch {
+            if($play.strictFrame){throw}
             $play.fallback = $true
             Write-StudioLog "[游戏] 键盘回退至兼容写入：$_"
             if (Update-DeviceBinding -Force) { throw '设备变更，本次灯效中止' }
@@ -456,6 +548,7 @@ function Invoke-GameLights($items, $play, [bool]$clear) {
             return [pscustomobject]@{ ExitCode=0; Count=$keys.Count; Ms=$watch.ElapsedMilliseconds; Output='' }
         }
     }
+    if($play.strictFrame){throw '音乐律动不使用逐键回退'}
     if ($keys.Count -and $play.first) { Write-StudioLog "[游戏] 键盘兼容写入：$($script:DeviceProfileId)" }
     # 兼容路径让各行交错到达，不再先写完整第一行再写第二行。
     $ordered = New-Object System.Collections.ArrayList
@@ -464,10 +557,57 @@ function Invoke-GameLights($items, $play, [bool]$clear) {
     return Invoke-AA16250Lights -Items $ordered -DryRun:$script:DryRun -ForceClearKbdGlobal:$clear -Tag 'game'
 }
 
-function Send-Frame($f, [switch]$Force, [switch]$AllKeyboard, [switch]$KeyboardOnly, $GamePlay = $null) {
-    if (Update-DeviceBinding) { $Force = $true }   # 编号变了：整帧重发到新编号
+function Send-Frame($f, [switch]$Force, [switch]$AllKeyboard, [switch]$KeyboardOnly, $GamePlay = $null, [switch]$PadOnly, [switch]$HeartOnly) {
+    $st=$script:ModeState
+    if($GamePlay.strictFrame -and $st.liveScan -and (!$GamePlay.first -or $st.bindWait)){
+        # Poll once per frame. Only an already verified HID path may continue
+        # during a pending read. All numeric writes need a fresh device list.
+        $rd=Read-MusicDevices $st
+        if($rd.DirectPath){
+            # 严禁进入可能调用 setglobal / setone 的常规发送路径。
+            if(!$KeyboardOnly -or $script:Mode -ne 'music' -or $st.play -ne $GamePlay -or
+               !$st.hidOnly -or $GamePlay.device.Path -ne $rd.DirectPath -or (Get-RainbowTestHid)){
+                throw '无法核对音乐键盘目标'
+            }
+            $direct=New-Object System.Collections.ArrayList
+            foreach($l in $KbdLights){
+                $c=$f["1:$($l[1])"]
+                [void]$direct.Add(@(1,$l[1],$c[0],$c[1],$c[2]))
+            }
+            $reports=New-GameKeyReports $direct
+            if($st.phaseClock.ElapsedMilliseconds -ge $st.pathUntil){
+                return @{ExitCode=0;Count=0;Skipped=$true}
+            }
+            if(![YmccRainbowHid]::SendKeyFrame($rd.DirectPath,[byte[][]]$reports)){throw '独立键盘帧发送失败'}
+            foreach($l in $KbdLights){$key="1:$($l[1])";$script:Sent[$key]=$f[$key]}
+            $script:Frame=$f
+            $st.timing.directFrames=1+[int]$st.timing.directFrames
+            return @{ExitCode=0;Count=$direct.Count}
+        }
+        if($rd){
+            if(Update-DeviceBinding -Scan $rd){$Force=$true}
+            if($rd.Ok -and $script:DeviceReadOk){
+                $rd.rebinds=$script:DeviceRebinds
+                $st.deviceSample=$rd
+            }
+        }elseif($st.bindWait -or !$GamePlay.device -or $GamePlay.device.Index -ne $script:KbdDev -or !$script:AA16250KbdGlobalCleared){
+            return [pscustomobject]@{ExitCode=1;BindingWait=$true;Count=0;Skipped=$true}
+        }
+    }elseif(Update-DeviceBinding -Force:$PadOnly){$Force=$true}
+    if($GamePlay.strictFrame -and $script:Mode -eq 'music' -and $script:ModeState.spectrum -and !$script:DeviceReadOk){
+        # No HID/CLI writes on uncertain targets, including on a retry.
+        return [pscustomobject]@{ExitCode=1;BindingWait=$true;Count=0;Skipped=$true}
+    }
     $items = New-Object System.Collections.ArrayList
-    foreach ($l in $AllLights) {
+    # Explicit AA18250 touchpad repaint: no first-frame blackout of other zones,
+    # and do not deduplicate a manual retry against a previous software send.
+    $targets = $AllLights
+    if ($PadOnly) { $targets = $ZoneLights['touchpad']; $Force = $true }
+    if ($HeartOnly) {
+        $targets=@($KbdLights | Where-Object {$_[1] -notin 33,54,59,73,82,105,107,110}) + $ZoneLights.touchpad
+        $Force=$true
+    }
+    foreach ($l in $targets) {
         if ($KeyboardOnly -and [int]$l[0] -ne 1) { continue }
         $k = "$($l[0]):$($l[1])"
         if ($GamePlay -and !$GamePlay.targets.ContainsKey($k)) { continue }
@@ -477,7 +617,7 @@ function Send-Frame($f, [switch]$Force, [switch]$AllKeyboard, [switch]$KeyboardO
             [void]$items.Add(@($l[0], $l[1], $c[0], $c[1], $c[2]))
         }
     }
-    if ($script:RainbowStarted -and $items.Count -gt 0) {
+    if ($script:RainbowStarted -and $items.Count -gt 0 -and !($GamePlay.first -and $script:ModeState.links.body)) {
         # 正在播放彩虹的分区：颜色没有变的灯不重写，免得只改键盘时盖掉机身彩虹、只改触摸板时结束键盘彩虹
         $keepItems = New-Object System.Collections.ArrayList
         foreach ($it in $items) {
@@ -568,6 +708,9 @@ function Send-Frame($f, [switch]$Force, [switch]$AllKeyboard, [switch]$KeyboardO
     if ($r.ExitCode -eq 0) { Register-WriteOutcome $requested ([int]$r.Count) $unbound }
     else { $script:WriteReport.failed = $true; Add-WriteReason "灯控失败（退出码 $($r.ExitCode)），请检查设备连接和灯控程序" }
     if ($r.ExitCode -eq 0) {
+        if ($script:NativePreview -and $script:NativePreview.builtin -and $r.Count -gt 0 -and $script:KbdDev -ge 0) {
+            foreach($it in $items){if($it[0] -eq 1){$script:NativePreview.Remove('builtin');break}}
+        }
         $script:Frame = $f
         foreach ($it in $items) { $script:Sent["$($it[0]):$($it[1])"] = @($it[2], $it[3], $it[4]) }
     }
@@ -1622,10 +1765,12 @@ if (-not (Test-Path $ConfigFile)) {
   }
 }
 '@
-    [IO.File]::WriteAllText($ConfigFile, $defaultCfg, (New-Object Text.UTF8Encoding($false)))
-    Write-StudioLog '[配置] 未找到 custom_config.json，已生成默认配置'
+    $script:FirstLaunch = $true
+    $script:Config = ConvertFrom-Json -InputObject $defaultCfg
+} else {
+    $script:FirstLaunch = $false
+    $script:Config = Read-JsonFile $ConfigFile
 }
-$script:Config = Read-JsonFile $ConfigFile
 
 function Save-Config($cfg) {
     if (Test-Path $ConfigFile) { Copy-Item $ConfigFile $BackupFile -Force }
@@ -1674,6 +1819,101 @@ function Update-Sys {
         $os = Get-CimInstance Win32_OperatingSystem
         $script:Sys.ram = [math]::Round(100.0 * ($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize, 1)
     } catch {}
+}
+
+# Keep UI-only sampling off the lamp thread, including static and key modes.
+function Update-MediaMetrics {
+    $worker=$script:MetricsWorker
+    if($worker -and $worker.pending){
+        if(!$worker.pending.IsCompleted){return}
+        try{
+            $result=$worker.shell.EndInvoke($worker.pending)
+            if($result.Count -eq 2){
+                $script:Gpu=$result[0]
+                $script:Sys=$result[1]
+            }
+        }catch{$script:Gpu.error="$_"}
+        $worker.pending=$null
+    }
+    if($worker -and ((Get-Date)-$worker.at).TotalSeconds -lt 2.5){return}
+    if(!$worker){
+        $shell=[PowerShell]::Create()
+        [void]$shell.AddScript('param($smi,$probe,$powerModule) $script:Gpu=[ordered]@{sampledAt=[datetime]::MinValue}; $script:Sys=[ordered]@{sampledAt=[datetime]::MinValue}').AddArgument($smi).AddArgument($script:ThermalProbe).AddArgument($script:PowerModule)
+        [void]$shell.AddScript(${function:Update-Gpu}.ToString()).AddScript(${function:Update-Sys}.ToString()).AddScript({
+            if(!$script:CpuBrand){
+                try{$script:CpuBrand=(Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction Stop).ProcessorNameString.Trim()}catch{}
+            }
+            $script:Sys.cpuName=$script:CpuBrand
+            if($powerModule){
+                try{
+                    . $powerModule
+                    if(!$script:PowerCache){$script:PowerCache=@{}}
+                    $script:Sys.power=Get-YmccLaptopSample $script:PowerCache
+                }catch{$script:Sys.power=$null}
+            }
+            if($probe){
+                try{
+                    if(!$script:ReadCache){$script:ReadCache=@{}}
+                    . $probe -Library
+                    $script:Sys.thermal=Get-YmccSensorSample $script:ReadCache
+                }catch{$script:Sys.thermal=@{state='unavailable';reason=$_.Exception.Message}}
+            }
+            $script:Gpu
+            $script:Sys
+        }.ToString())
+        $script:MetricsWorker=$worker=@{shell=$shell}
+    }
+    $worker.at=Get-Date
+    $worker.pending=$worker.shell.BeginInvoke()
+}
+
+function Get-HomeThermal {
+    $now=[datetime]::UtcNow.Ticks
+    $sample=$null
+    if($script:CoolingView){
+        $live=Receive-YmccSensorSample $script:CoolingView
+        if($live -and $live.state -eq 'ok'){
+            $bits=$script:CoolingView.ReadInt32(60)
+            $live.mode=$script:CoolingView.ReadInt32(0)
+            $gpu=$script:CoolingView.ReadInt32(4)
+            $live.gpu=if($gpu -gt 0 -and $gpu -le 130){$gpu}else{$null}
+            $live.manual=!!($bits -band 65536)
+            $live.roles=@(for($i=0;$i -lt $live.fans.Count;$i++){('unknown','cpu','gpu','shared')[($bits -shr (2*$i)) -band 3]})
+            if($script:CoolingView.ReadInt64(8) -eq [long]$live.at){
+                $live.shared=$true
+                $live.cpuName=$script:Sys.cpuName
+                $live.fanSlots=$live.fans.Count
+                return $live
+            }
+        }
+    }
+    if($script:SensorView){
+        if(($now-$script:SensorView.ReadInt64(0)) -ge 2500*[timespan]::TicksPerMillisecond){
+            $script:SensorView.Write(0,$now)
+        }
+        $sample=Receive-YmccSensorSample $script:SensorView
+    }
+    if(!$sample){$sample=$script:Sys.thermal}
+    $s=[ordered]@{cpuName=$script:Sys.cpuName;cpu=$null;fans=@();fanSlots=[int]$script:HomeFanSlots;state='loading';at=$script:Sys.sampledAt.Ticks.ToString()}
+    if(!$script:ThermalProbe){$s.state='unsupported'}
+    elseif($sample){
+        $s.state=$sample.state
+        if($sample.state -eq 'ok'){
+            if($now-[long]$sample.at -le 8*[timespan]::TicksPerSecond) {
+                $s.cpu=$sample.cpu
+                $s.fans=$sample.fans
+                if($script:Platform.limited -or $sample.fans.Count){$s.fanSlots=$sample.fans.Count}
+                if($script:Platform.code -eq 'DA15260'){
+                    $s.mode=$sample.mode
+                    $s.gpu=$sample.gpu
+                    $s.fanIds=$sample.fanIds
+                    $s.roles=$sample.roles
+                }
+                $s.at=$sample.at
+            }else{$s.state='stale'}
+        }
+    }
+    return $s
 }
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -1765,19 +2005,902 @@ $script:ModeStarted = $null
 $script:ModeTicks = 0
 $script:ModeDirty = $true
 $script:ModeInfo = [ordered]@{}
-$ModeIntervalMs = @{ shortcuts = 60; idle = 1000; hardware_bar = 1500; ambilight = 300; anim_scanner = 0; anim_wave = 0; timer = 200; app_auto = 1000; lol_live = 500; skill_watcher = 150; wow_beacon = 120; custom_keys = 1000 }
-$ValidModes = @('idle','shortcuts','hardware_bar','ambilight','anim_scanner','anim_wave','timer','app_auto','lol_live','skill_watcher','wow_beacon','custom_keys')
+# 一次性硬件效果；类型和模式来自随包 Doc/alienrgb-cli.md。
+function New-NativeEffectCommand([int]$index,[int]$version,[string]$effect,[string]$a,[string]$b) {
+    if ($index -lt 0) {throw '键盘未连接'}
+    $v5=@{off=0;breath=2;wave=3;dual=4;pulse=8;mixed=9;rider=10;laser=11}
+    $v8=@{off=0;morph=1;pulse=2;back=3;breath=7;spectrum=8;wave=15;rainbow=16;circle=17}
+    if ($version -eq 5){$codes=$v5} elseif($version -eq 8){$codes=$v8} else {throw '未验证的灯控接口'}
+    if (!$codes.ContainsKey($effect)) {throw '该键盘不支持此硬件效果'}
+    $command="setglobal=$index,$($codes[$effect]),1"
+    if ($effect -notin 'off','spectrum','rainbow') {
+        $command+=','+((ConvertTo-Rgb $a) -join ',')
+        if ($effect -in 'dual','morph','back','mixed') { $command+=','+((ConvertTo-Rgb $b) -join ',') }
+    }
+    return $command
+}
+function Set-NativeEffect($body){
+    try {
+        if ($script:DryRun -or $script:DeviceBindLocked) {throw '模拟模式不写灯'}
+        $model=[string]$body.model
+        if($model -eq 'aw510k' -and $script:ModeState.links.aw510k){throw '请先从首页联动中取消 AW510K'}
+        $rd=Read-HardwareStatus
+        if(!$rd.Ok){throw '无法读取设备列表'}
+        $devices=Get-HardwareDeviceList $rd.Text
+        if($model -eq 'builtin'){
+            $hw=Resolve-HardwareProfile $rd.Text
+            if($hw.profile -ne $script:DeviceProfileId -or $hw.kbd_dev -lt 0){throw '未匹配内置键盘'}
+            $idx=$hw.kbd_dev
+            $hits=@($devices | Where-Object Index -eq $idx)
+            if($hits.Count -ne 1 -or @($devices|Where-Object {$_.Vid -eq 3426 -and $_.Pid -eq $hits[0].Pid}).Count -ne 1){throw '键盘编号不唯一'}
+        } else {
+            if($model -ne 'aw510k' -and !$script:Community[$model]){throw '未匹配的键盘'}
+            $targets=Get-AccessoryTargets $devices
+            if(!$targets.ContainsKey($model)){throw '键盘未连接或有重复设备'}
+            $idx=$targets[$model]
+        }
+        $version=if($model -in 'aw510k','aw410k'){8}else{5}
+        if($rd.Text -notmatch "(?m)^\s*Device #$idx\s+-[^\r\n]*,\s*APIv$version\s*,"){throw '灯控接口不匹配，未发送'}
+        $cmd=New-NativeEffectCommand $idx $version $body.effect $body.color $body.second
+        if($model -eq 'builtin'){Start-Mode 'idle' $null}
+        $msg=& $script:AA16250Cli $cmd 2>&1
+        if($LASTEXITCODE -ne 0 -or ($msg -join ' ') -match '\berror\b|failed|invalid|unsupported|not supported'){throw '硬件效果发送失败'}
+        if($model -eq 'builtin'){
+            $script:ActivePreset=$null
+            $script:RainbowOn['keyboard']=$false
+            Update-RainbowStarted
+            $script:AA16250KbdGlobalCleared=$false
+            foreach($key in @($script:Sent.Keys)){if($key -like '1:*'){$script:Sent.Remove($key)}}
+        } else {
+            $script:NativeExternal[$model]=($body.effect -ne 'off')
+            $script:AccessoryColors[$model]=@{}
+        }
+        if($body.effect -eq 'off'){$script:NativePreview.Remove($model)}
+        else {
+            $script:NativePreview[$model]=@{ effect=[string]$body.effect; color=[string]$body.color; second=[string]$body.second; at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+        }
+        Write-StudioLog "[硬件灯效] $model $($body.effect) APIv$version"
+        return @{ok=$true}
+    } catch {return @{ok=$false;error=$_.Exception.Message}}
+}
+$script:NativeExternal=@{}
+$script:NativePreview=@{}
+$script:ChassisPreview=$null
+$script:KeyboardWaveAt=0
 
-function Start-Mode([string]$mode, $opts) {
+# Only match a single active internal array. Do not fall back to a USB or default recording device.
+function Select-InternalArray($endpoints) {
+    $arrays=@($endpoints | Where-Object {
+        $_.state -eq 1 -and $_.form -eq 4 -and $_.bus -in 'SOUNDWIRE','INTELAUDIO','HDAUDIO' -and
+        $_.name -match 'Microphone Array|Array Microphone|麦克风阵列|阵列麦克风|內建麥克風|麥克風陣列' -and
+        $_.path -match '^\{[0-9]+\}\.(SOUNDWIRE|INTELAUDIO|HDAUDIO)\\' -and $_.path -notmatch 'USB|Bluetooth' -and
+        $_.id -match '^\{[a-fA-F0-9-]{36}\}$'
+    })
+    if($arrays.Count -ne 1){throw '无法唯一确认内置麦克风阵列，未启用麦克风'}
+    return "{0.0.1.00000000}.$($arrays[0].id)"
+}
+function Get-InternalArray {
+    $base='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture'
+    $endpoints=foreach($k in Get-ChildItem -LiteralPath $base -ErrorAction Stop){
+        $state=$k.GetValue('DeviceState')
+        if($state -ne 1){continue}
+        $props=Get-ItemProperty -LiteralPath "$($k.PSPath)\Properties" -ErrorAction Stop
+        @{id=$k.PSChildName;state=$state;name=$props.'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
+          bus=$props.'{a45c254e-df1c-4efd-8020-67d146a850e0},24';path=$props.'{b3f8fa53-0004-438e-9003-51a46e139bfc},2'
+          form=$props.'{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0'}
+    }
+    return Select-InternalArray $endpoints
+}
+function Get-MicSession($req) {
+    $key=[string]$req.Headers['X-YMCC-Mic']
+    if((Test-VoiceLocalRequest $req) -or $req.ContentType -notlike 'application/json*' -or
+       $req.Headers['Origin'] -ne "http://$($req.Headers['Host'])" -or $key -cnotmatch '^[0-9a-f]{32}$'){return ''}
+    return $key
+}
+function Stop-MusicMic([string]$reason=''){
+    $script:PlaybackMeter.DisableInput()
+    $script:ModeState.micSession=''
+    $script:ModeState.micNotice=$reason
+    $script:ModeInfo.micActive=$false
+    $script:ModeInfo.source='系统播放输出'
+    $script:ModeInfo.micNotice=$reason
+    $script:ModeInfo.Remove('inputLevel')
+    $script:ModeInfo.Remove('systemLevel')
+}
+function Update-MusicSources {
+    $st=$script:ModeState
+    $m=$script:PlaybackMeter
+    if($st.micSession -and $m.InputError){
+        Stop-MusicMic "$($m.InputError) · 继续跟随系统播放声"
+    }
+    if($st.micSession){
+        $script:ModeInfo.source='系统播放声 + 内置麦克风'
+        $script:ModeInfo.micActive=$true
+        $script:ModeInfo.inputLevel=$m.InputLevel
+        $script:ModeInfo.systemLevel=$m.SystemLevel
+    }
+    if($st.micNotice){$script:ModeInfo.micNotice=$st.micNotice}
+}
+function Stop-PlaybackMeter {
+    if($script:PlaybackMeter){$script:PlaybackMeter.Stop();$script:PlaybackMeter=$null}
+}
+function Get-MusicLevel([double]$value,[double]$previous) {
+    $target=if($value -lt 0.008){0.0}else{[math]::Sqrt([math]::Min(1.0,$value*1.6))}
+    $mix=if($target -gt $previous){0.8}else{0.33}
+    $v=$previous+($target-$previous)*$mix
+    if($v -lt 0.012){return 0.0}
+    return $v
+}
+# Six columns shared by the FFT and screen sampler. Physical lamp numbers from aa16250_zones.json.
+# Media routing accepts only named destinations.
+function New-MediaLinks($opts,[bool]$movie) {
+    $inputLinks=Get-Prop $opts 'links'
+    $plan=@{body=$movie;aw510k=$false;aw610m=$false;aw620m=$false;aw520h=$false;notice=''}
+    if($null -ne $inputLinks){
+        foreach($k in 'body','aw510k','aw610m','aw620m','aw520h'){
+            $v=Get-Prop $inputLinks $k
+            if($k -in 'aw620m','aw520h' -and $null -eq $v){continue}
+            if($v -isnot [bool]){throw '联动范围格式不正确'}
+            $plan[$k]=$v
+        }
+    }
+    return $plan
+}
+function Set-MediaBody($f,$surface) {
+    $wave=$surface -is [Ymcc.RainbowSpectrum]
+    foreach($name in 'rear_bar','touchpad','fans'){
+        $lights=$ZoneLights[$name]
+        for($i=0;$i -lt $lights.Count;$i++){
+            $x=$i/[math]::Max(1,$lights.Count-1)
+            if($wave){$color=$surface.Strip($x)}
+            elseif($name -eq 'touchpad'){$color=$surface.At(.2+.6*$x,1)}
+            else{$color=$surface.At($x,0)}
+            Set-FrameLight $f $lights[$i] $color
+        }
+    }
+    if($wave){
+        Set-FrameZone $f 'head' ($surface.Strip(.4))
+        Set-FrameZone $f 'power' ($surface.Strip(1))
+    }else{
+        Set-FrameZone $f 'head' ($surface.At(.4,0))
+        Set-FrameZone $f 'power' ($surface.At(1,0))
+    }
+}
+function Get-LinkedColors($model,$surface,$waveKeys=$null){
+    $out=@{}
+    if($model -eq 'aw610m'){
+        $out['0']=ConvertTo-Hex ($surface.Mouse())
+    }elseif($model -eq 'aw510k'){
+        foreach($id in (Get-Aw510Keys).Values){$out[[string]$id]=$surface.External($id)}
+        if($waveKeys.current.external){
+            foreach($pair in $waveKeys.current.external.GetEnumerator()){$out[$pair.Key]=$pair.Value}
+        }
+    }
+    return $out
+}
+# One in-flight CLI per target. No queue: sample the newest palette when ready.
+function Start-LinkedWrite($commands){
+    $psi=New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName=$script:AA16250Cli
+    $psi.Arguments=$commands -join ' '
+    $psi.UseShellExecute=$false
+    $psi.CreateNoWindow=$true
+    $psi.RedirectStandardOutput=$true
+    $psi.RedirectStandardError=$true
+    $p=[Diagnostics.Process]::Start($psi)
+    return @{process=$p; stdout=$p.StandardOutput.ReadToEndAsync(); stderr=$p.StandardError.ReadToEndAsync()}
+}
+function Close-LinkedWrite($job){
+    if(!$job){return}
+    if($job.batch){$job.batch.Stop();return}
+    $p=$job.process
+    try{
+        if(!$p.HasExited -and !$p.WaitForExit(250)){
+            $p.Kill()
+            [void]$p.WaitForExit(500)
+        }
+    }catch{}finally{$p.Dispose()}
+}
+function Close-MusicProcess($job){
+    if(!$job -or !$job.process){return}
+    # 只取消本服务持有的命令，不在灯效线程阻塞等待驱动返回。
+    try{if(!$job.process.HasExited){$job.process.Kill()}}catch{}
+    finally{$job.process.Dispose()}
+}
+function Close-MusicScan($st){
+    Close-MusicProcess $st.scanJob
+    $st.scanJob=$null
+}
+function Stop-NumberedMusicWrites($st){
+    if($st.bodyWrite){
+        Close-MusicProcess $st.bodyWrite
+        $st.bodyWrite=$null
+        $st.bodyLeds=$null
+        foreach($id in 0..40){$script:Sent.Remove("0:$id")}
+    }
+    foreach($w in $st.workers.Values){
+        if(!$w.job.process -or $w.job.batch){continue}
+        Close-MusicProcess $w.job
+        $w.job=$null
+        $w.resend=$true
+    }
+}
+# 仅在全设备查询变慢时，后台独立核对 A51 键盘。结果只授权同一路径的
+# HID 整帧，绝不更新设备表时间，也不能用于按编号调用 CLI。
+function Get-MusicKeyboardPath($st, $now) {
+    $dev=$st.play.device
+    if(!$st.guardHid -or !$st.liveScan -or $st.play.first -or !$st.play.started -or
+       !$st.play.strictFrame -or $st.bindWait -or !$script:DeviceReadOk -or
+       !$dev.Supported -or !$dev.Path -or $dev.Index -ne $script:KbdDev -or
+       $script:KbdDev -lt 0 -or !$script:AA16250KbdGlobalCleared -or $script:RainbowStarted -or
+       $script:DeviceProfileId -ne 'a51' -or $script:DryRun -or $script:DeviceBindLocked){return}
+    $task=$st.keyCheck
+    if($task -and $task.IsCompleted){
+        $st.keyCheck=$null
+        $st.checkedPath=$null
+        if($task.IsFaulted -or $task.IsCanceled -or $now-$st.keyCheckAt -ge 700){return}
+        $matchesHid=@($task.Result | Where-Object {
+            $_.Vid -eq 3426 -and $_.Pid -eq 11196 -and $_.Usage -eq 204 -and
+            $_.FeatureLen -eq 64 -and $_.OutputLen -eq 0
+        })
+        if($matchesHid.Count -ne 1 -or $matchesHid[0].Path -ne $dev.Path){throw '键盘接口变化或不唯一'}
+        $st.checkedPath=$dev.Path
+        $st.pathUntil=$st.keyCheckAt+800
+    }
+    if(!$st.keyCheck -and (!$st.checkedPath -or $now+400 -ge $st.pathUntil)){
+        $st.keyCheckAt=$now
+        $st.keyCheck=[YmccRainbowHid]::FindA51Async()
+    }
+    if($st.checkedPath -eq $dev.Path -and $now+75 -lt $st.pathUntil){return $dev.Path}
+}
+
+function Read-MusicDevices($st){
+    $job=$st.scanJob
+    $age=$script:DeviceCheckClock.ElapsedMilliseconds
+    $now=$st.phaseClock.ElapsedMilliseconds
+    try{
+        if(!$job -and ($now -ge $st.scanDue -or !$script:DeviceReadOk)){
+            $job=Start-LinkedWrite @('status')
+            $job.clock=[Diagnostics.Stopwatch]::StartNew()
+            $job.rebinds=$script:DeviceRebinds
+            $st.scanJob=$job
+            $st.scanDue=$now+$(if($st.links.aw610m -or $st.links.body -or $st.workers.aw510k.compat){125}else{450})
+        }
+        if($job){
+            $ms=$job.clock.ElapsedMilliseconds
+            if($ms -gt $st.timing.maxScanMs){$st.timing.maxScanMs=$ms}
+            if($job.process.HasExited -and $job.stdout.IsCompleted -and $job.stderr.IsCompleted){
+                $text=$job.stdout.Result+$job.stderr.Result
+                $exit=$job.process.ExitCode
+                Close-MusicScan $st
+                if($exit -ne 0 -or !(Test-HardwareStatusText $text)){throw '读取设备列表失败'}
+                $devices=Get-HardwareDeviceList $text
+                if(@($devices|Where-Object {$_.Vid -eq 3426 -and $_.Pid -eq 11196}).Count -ne 1 -or
+                   @($devices|Where-Object {$_.Vid -eq 6268 -and $_.Pid -eq 1361}).Count -gt 1 -or
+                   @($devices.Index|Sort-Object -Unique).Count -ne $devices.Count){throw '设备编号或内置接口不唯一'}
+                if($ms -le 200 -and $job.rebinds -eq $script:DeviceRebinds){
+                    if($st.hidOnly){
+                        $st.hidOnly=$false
+                        $st.links.notice=[string]$st.links.bodyNotice
+                        Write-StudioLog '[音乐] 设备表已更新，恢复编号联动'
+                    }
+                    $st.checkedPath=$null
+                    $st.timing.checks++
+                    return @{Ok=$true;Text=$text;clock=$job.clock;targets=(Get-AccessoryTargets $devices)}
+                }
+                # A slow but successful scan cannot authorise a numbered write.
+                $st.timing.late++
+                $st.scanDue=0
+                $st.deviceSample=$null
+            }
+        }
+        if($st.guardHid -and $age -lt 6500 -and ($age -ge 700 -or ($job -and $ms -ge 220))){
+            $path=Get-MusicKeyboardPath $st $now
+            if($path -and $age -ge $script:DeviceCheckIntervalMs){
+                $st.deviceSample=$null
+                if(!$st.hidOnly){
+                    Stop-NumberedMusicWrites $st
+                    $st.hidOnly=$true
+                    $st.links.notice='设备确认中，键盘继续播放'
+                    Write-StudioLog '[音乐] 设备表延迟，键盘已独立核验，暂停编号写入'
+                }
+                return @{DirectPath=$path}
+            }
+        }
+        if($age -ge $script:DeviceCheckIntervalMs){throw '读取设备列表超时'}
+    }catch{
+        Close-MusicScan $st
+        $st.deviceSample=$null
+        $st.scanDue=0
+        return @{Ok=$false;Error="$_"}
+    }
+}
+function Test-MusicSample($st){
+    $rd=$st.deviceSample
+    return ($null -ne $rd -and $script:DeviceReadOk -and $rd.rebinds -eq $script:DeviceRebinds -and $rd.clock.ElapsedMilliseconds -le 200)
+}
+function Stop-MusicBody($st){
+    if($st.bodyWrite){
+        Close-LinkedWrite $st.bodyWrite
+        $st.bodyWrite=$null
+        # A stopped writer may have partially completed. Don't deduplicate against it.
+        foreach($id in 0..40){$script:Sent.Remove("0:$id")}
+    }
+    $st.bodyLeds=$null
+}
+function Stop-LinkedWrites($st){
+    $st.keyCheck=$null
+    $st.checkedPath=$null
+    $st.hidOnly=$false
+    if($st.scanJob){Close-MusicScan $st}
+    $st.deviceSample=$null
+    Stop-MusicBody $st
+    if(!$st.workers){return}
+    foreach($w in $st.workers.Values){
+        if($w.pipe){Close-DellStream $w}
+        if($w.job){Close-LinkedWrite $w.job;$w.job=$null}
+    }
+}
+function Complete-LinkedWrite($st,$model,$w){
+    $job=$w.job
+    if(!$job){return}
+    $ms=$job.clock.ElapsedMilliseconds
+    if($job.batch){
+        # USB 暂时阻塞时取消余下旧帧。等线程真正退出后再核验路径，
+        # 不在主循环等待，也不并发启动逐键 CLI。
+        if(!$job.batch.Done -and !$job.cancelled){
+            if($ms -lt 1600){return}
+            $job.batch.Cancel()
+            $job.cancelled=$true
+            $w.problem='510K 响应较慢，等待重新确认'
+            Write-StudioLog '[联动] 510K 旧帧已请求取消，等待接口恢复'
+        }
+        if($job.cancelled -or (($st.hidOnly -or $w.sent -gt 0) -and !$job.batch.Ok)){
+            if(!$job.batch.Done){
+                if($ms -ge 7500){
+                    $st.links[$model]=$false
+                    $w.problem='510K 无响应，已暂停该设备'
+                }
+                return
+            }
+            $w.job=$null
+            $w.path=$null
+            $w.hidJob=$null
+            $w.resend=$true
+            $w.failures++
+            $w.next=(Get-Date).AddMilliseconds(120)
+            if($w.failures -ge 3){
+                $st.links[$model]=$false
+                $w.problem='510K 连续超时，已暂停该设备'
+            }
+            return
+        }
+        if(!$job.batch.Ok){$w.compat=$true;throw '整帧失败，切换兼容模式'}
+    }else{
+    if(!$job.process.HasExited -or !$job.stdout.IsCompleted -or !$job.stderr.IsCompleted){
+        if($ms -lt 7000){return}
+        throw '发送超时'
+    }
+    $output=$job.stdout.Result+$job.stderr.Result
+    if($job.process.ExitCode -ne 0 -or $output -match '(?i)\berror\b|failed|device not found|invalid'){throw '写入失败'}
+    }
+    $script:NativeExternal.Remove($model)
+    $script:NativePreview.Remove($model)
+    foreach($id in $job.colors.Keys){$script:AccessoryColors[$model][$id]=$job.colors[$id]}
+    Close-LinkedWrite $job
+    $w.job=$null
+    if($job.batch -and $w.resend){Write-StudioLog '[联动] 510K 已恢复整帧发送'}
+    $w.sent++
+    $w.resend=$false
+    $w.failures=0
+    $w.problem=''
+    $w.ms=$ms
+    $w.next=if($job.batch){[datetime]::MinValue}
+        elseif($model -eq 'aw610m' -and $st.spectrum){(Get-Date).AddMilliseconds([math]::Max(0.0,85.0-$ms))}
+        else{(Get-Date).AddMilliseconds([math]::Max(70.0,[math]::Min(450.0,$ms*0.25)))}
+    if($w.sent -eq 1){Write-StudioLog "[联动] $model 首帧成功 $ms ms"}
+}
+# Separate workers own the exact Dell device, never an AlienFX numeric index.
+# A worker accepts one RGB value at a time. Sample only after the previous reply.
+function Close-DellStream($w){
+    $io=$w.pipe
+    if(!$io){return}
+    $w.pipe=$null
+    try{
+        $io.process.StandardInput.Close()
+        if(!$io.process.HasExited -and !$io.process.WaitForExit(90)){$io.process.Kill()}
+    }catch{}finally{$io.process.Dispose()}
+}
+function Start-DellStream([string]$model,$w){
+    if($model -cnotin 'aw520h','aw620m'){throw '型号不匹配'}
+    if($script:Aw620Request -and $script:Aw620Request.plan.model -eq $model){throw '设备正在调色或检查，稍后再试'}
+    $paths=Get-Aw620Setup $model
+    if(!$paths){throw '组件不匹配，保留只读'}
+    $psi=New-Object Diagnostics.ProcessStartInfo
+    $psi.UseShellExecute=$false
+    $psi.CreateNoWindow=$true
+    $psi.RedirectStandardInput=$true
+    $psi.RedirectStandardOutput=$true
+    $psi.RedirectStandardError=$true
+    $psi.FileName=$paths.cli
+    $psi.Arguments='-NoProfile -NonInteractive -File "' + $paths.src + '" stream -Model ' + $model
+    $p=[Diagnostics.Process]::Start($psi)
+    $w.pipe=@{process=$p;clock=[Diagnostics.Stopwatch]::StartNew();start=0;next=0;expected='READY'}
+    $w.pipe.stderr=$p.StandardError.ReadToEndAsync()
+    $w.pipe.read=$p.StandardOutput.ReadLineAsync()
+}
+function Step-DellStream($st,$model,$w){
+    if(!$w.pipe){Start-DellStream $model $w;return}
+    $io=$w.pipe
+    $now=$io.clock.ElapsedMilliseconds
+    if($io.process.HasExited){
+        switch($io.process.ExitCode){
+            11 {if($model -eq 'aw620m'){throw '请移动鼠标唤醒后重新选择'};throw '请检查 USB 连接'}
+            12 {throw '插件或灯区不匹配'}
+            13 {throw '未接受临时灯效'}
+            16 {throw '设备重复，无法定位'}
+            default {throw '接口已退出，请刷新设备'}
+        }
+    }
+    if($io.read){
+        if(!$io.read.IsCompleted){
+            if($now-$io.start -gt $(if($io.expected -eq 'READY'){8000}else{1800})){throw '响应超时'}
+            return
+        }
+        $ack=$io.read.GetAwaiter().GetResult()
+        if($null -eq $ack -and $now-$io.start -lt 8000){return}
+        if($ack -cne $io.expected){throw '接口应答异常'}
+        $io.read=$null
+        if($io.rgb){
+            $w.ms=$now-$io.start
+            $w.sent++
+            $w.color=$io.rgb
+            $script:AccessoryColors[$model]=@{'1'=$w.color}
+            if($model -eq 'aw620m'){
+                $script:AccessoryColors[$model]['2']=$w.color
+                $script:AccessoryColors[$model]['3']=$w.color
+            }
+        }
+    }
+    if($now -lt $io.next -or !$st.surface){return}
+    $rgb=ConvertTo-Hex ($st.surface.Mouse())
+    if($rgb -cnotmatch '^#[0-9A-F]{6}$'){throw '颜色无效'}
+    if($w.color -ceq $rgb -and $now-$io.start -lt 3000){return}
+    $io.rgb=if($w.color -cne $rgb){$rgb}else{$null}
+    $io.start=$now
+    $io.next=$now+260
+    $line=$rgb.Substring(1)
+    $io.expected="OK $line"
+    $io.process.StandardInput.WriteLine($line)
+    $io.process.StandardInput.Flush()
+    $io.read=$io.process.StandardOutput.ReadLineAsync()
+}
+function Send-LinkedAccessories($st){
+    $links=$st.links
+    if(!$links -or $script:DryRun -or $script:DeviceBindLocked){return}
+    if(!$st.workers){$st.workers=@{}}
+    $targets=$null
+    foreach($model in 'aw620m','aw520h'){
+        if(!$links[$model]){continue}
+        if(!$st.workers[$model]){$st.workers[$model]=@{sent=0}}
+        $w=$st.workers[$model]
+        try{Step-DellStream $st $model $w}
+        catch{
+            Close-DellStream $w
+            $links[$model]=$false
+            $w.problem="$($model.ToUpperInvariant()) $_"
+            Write-StudioLog "[联动] $($w.problem)"
+        }
+    }
+    foreach($model in 'aw610m','aw510k'){
+        if(!$links[$model]){continue}
+        if(!$st.workers[$model]){$st.workers[$model]=@{sent=0;failures=0;next=[datetime]::MinValue}}
+        $w=$st.workers[$model]
+        try{
+            Complete-LinkedWrite $st $model $w
+            if(!$links[$model] -or $w.job -or (Get-Date) -lt $w.next){continue}
+            if($st.liveScan){
+                $rd=$st.deviceSample
+                $fresh=Test-MusicSample $st
+                if($fresh -and !$rd.targets.ContainsKey($model)){
+                    $links[$model]=$false
+                    $w.problem="$model 未唯一匹配，已移出联动"
+                    continue
+                }
+                if($model -eq 'aw610m' -and (!$fresh -or $rd.mouseUsed)){continue}
+                if($model -eq 'aw510k' -and !$w.compat -and !$script:NativeExternal[$model]){
+                    # Prefetch the single targeted HID check before the old path expires.
+                    if(!$w.hidJob -and (!$w.path -or (Get-Date).AddMilliseconds(550) -ge $w.verifiedUntil)){
+                        $w.hidJob=[YmccRainbowHid]::FindAw510Async()
+                        $w.hidClock=[Diagnostics.Stopwatch]::StartNew()
+                    }
+                    if($w.hidJob -and $w.hidJob.IsCompleted -and ($fresh -or ($st.hidOnly -and $w.path))){
+                        $task=$w.hidJob
+                        $w.hidJob=$null
+                        if($task.IsFaulted -or $w.hidClock.ElapsedMilliseconds -gt 1000){$w.path=$null;continue}
+                        $hid=@($task.Result | Where-Object {$_.Vid -eq 1266 -and $_.Pid -eq 6192 -and $_.Usage -eq 1 -and $_.FeatureLen -eq 65 -and $_.OutputLen -eq 65})
+                        if(!$fresh){
+                            # 只能续用再次核验的原 510K 路径。没有当前设备表时禁止换设备或走编号写入。
+                            if($hid.Count -ne 1 -or $hid[0].Path -ne $w.path){$w.path=$null;continue}
+                            $w.verifiedUntil=(Get-Date).AddSeconds(2)
+                        }else{
+                            $idx=$rd.targets[$model]
+                            if($hid.Count -eq 1 -and $rd.Text -match "(?m)^\s*Device #$idx\s+-[^\r\n]*,\s*APIv8\s*,"){
+                                $w.path=$hid[0].Path
+                                $w.verifiedUntil=(Get-Date).AddSeconds(3)
+                            }else{$w.path=$null;$w.compat=$true}
+                        }
+                    }
+                    if(!$w.compat -and (!$w.path -or (Get-Date) -ge $w.verifiedUntil)){continue}
+                }
+            }
+            $colors=Get-LinkedColors $model $st.surface $st.waveKeys
+            $changed=@{}
+            foreach($id in $colors.Keys){
+                if($w.resend -or !$w.sent -or $script:AccessoryColors[$model][$id] -ne $colors[$id]){$changed[$id]=$colors[$id]}
+            }
+            if(!$changed.Count){continue}
+            $fast=$model -eq 'aw510k' -and !$w.compat -and !$script:NativeExternal[$model] -and $script:AA16250Cli -like '*.exe'
+            if($fast -and $w.path -and (Get-Date) -lt $w.verifiedUntil){
+                $w.job=@{batch=[Ymcc.KeyBatch]::new($w.path,$changed);colors=$changed;clock=[Diagnostics.Stopwatch]::StartNew()}
+                continue
+            }
+            if($st.liveScan){
+                if(!(Test-MusicSample $st) -or ($fast -and !$w.compat)){continue}
+                $targets=$rd.targets
+            }elseif($null -eq $targets){
+                $rd=Read-HardwareStatus -TimeoutMs 650
+                if(!$rd.Ok){throw '读取设备超时或失败'}
+                $targets=Get-AccessoryTargets (Get-HardwareDeviceList $rd.Text)
+            }
+            if(!$targets.ContainsKey($model)){
+                $links[$model]=$false
+                $w.problem="$model 未唯一匹配，已移出联动"
+                continue
+            }
+            $idx=$targets[$model]
+            if($fast){
+                $hid=@(Get-RainbowHidList | ForEach-Object {$_} | Where-Object {$_.Vid -eq 1266 -and $_.Pid -eq 6192 -and $_.Usage -eq 1 -and $_.FeatureLen -eq 65 -and $_.OutputLen -eq 65})
+                if($hid.Count -eq 1 -and $rd.Text -match "(?m)^\s*Device #$idx\s+-[^\r\n]*,\s*APIv8\s*,"){
+                    $w.path=$hid[0].Path
+                    $w.verifiedUntil=(Get-Date).AddSeconds(3)
+                    $w.job=@{batch=[Ymcc.KeyBatch]::new($w.path,$changed);colors=$changed;clock=[Diagnostics.Stopwatch]::StartNew()}
+                    continue
+                }
+                $w.compat=$true
+            }
+            $commands=New-Object System.Collections.Generic.List[string]
+            if($script:NativeExternal[$model]){$commands.Add("setglobal=$idx,0,1")}
+            foreach($id in $changed.Keys){
+                $rgb=ConvertTo-Rgb $changed[$id]
+                $commands.Add("setone=$idx,$id,$($rgb -join ',')")
+            }
+            if($st.liveScan){
+                if(!(Test-MusicSample $st)){continue}
+                if($model -eq 'aw610m'){$rd.mouseUsed=$true}
+            }
+            $w.job=Start-LinkedWrite $commands
+            $w.job.colors=$changed
+            $w.job.clock=[Diagnostics.Stopwatch]::StartNew()
+        }catch{
+            if($w.job){Close-LinkedWrite $w.job;$w.job=$null}
+            $w.failures++
+            $w.next=(Get-Date).AddSeconds($w.failures)
+            $w.problem="$model $_"
+            if($w.failures -ge 3){$links[$model]=$false;$w.problem+='，已暂停'}else{$w.problem+='，重试中'}
+            Write-StudioLog "[联动] $($w.problem)"
+        }
+    }
+    $links.notice=(@(if($links.bodyNotice){$links.bodyNotice}
+        foreach($w in $st.workers.Values){if($w.problem){$w.problem}}) -join ' · ')
+    $links.progress=@{}
+    foreach($k in $st.workers.Keys){
+        $w=$st.workers[$k]
+        $links.progress[$k]=@{sent=$w.sent;ms=$w.ms;batch=[bool]($w.path -and !$w.compat)}
+    }
+}
+
+function New-MediaGrid {
+    $rows=@(
+      @(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15),
+      @(20,21,22,23,24,25,26,27,28,29,30,31,32,33,35,19),
+      @(40,40,42,43,44,45,46,47,48,49,50,51,52,53,54,55,16),
+      @(61,61,62,63,64,65,66,67,68,69,70,71,72,73,74,18,59),
+      @(81,82,83,84,85,86,87,88,89,90,91,92,94,94,114,17),
+      @(100,101,103,104,105,107,107,107,107,110,111,109,112,133,134,135)
+    )
+    $map=@{}
+    for($y=0;$y -lt 6;$y++){
+        $row=$rows[$y]
+        for($x=0;$x -lt $row.Count;$x++){
+            $map[[int]$row[$x]]=@(($x/($row.Count-1)),($y/5.0))
+        }
+    }
+    foreach($id in 105,107,110){$map[$id]=@(0.44,1.0)}
+    return $map
+}
+function Set-SpectrumFrame($f,$st,$meter){
+    if(!$st.surface){$st.surface=[Ymcc.RainbowSpectrum]::new([bool]$st.waveform)}
+    if($st.waveform){$samples=$meter.TakeWave()}else{$samples=$meter.TakeBands()}
+    $peak=$st.surface.Advance($samples,$st.phaseClock.Elapsed.TotalSeconds)
+    $script:ModeInfo=@{level=$peak;variant='spectrum';bands=$st.surface.Bands;bandColors=$st.surface.Colors;beat=$st.surface.Beat;source='系统播放输出'}
+    if($st.waveform){
+        $script:ModeInfo.variant='waveform'
+        $script:ModeInfo.waveform=$st.surface.Heights
+    }
+    foreach($key in $KbdLights){
+        $pos=$st.grid[[int]$key[1]]
+        $f["1:$($key[1])"]=$st.surface.At($pos[0],$pos[1])
+    }
+}
+
+function Step-Cinema {
+    $st=$script:ModeState
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $grid=[Ymcc.Cinema]::Sample([System.Windows.Forms.Screen]::PrimaryScreen.Bounds,$st.gridColors)
+    $st.gridColors=$grid
+    $st.surface=[Ymcc.Surface]::new($grid)
+    $script:Ambi.captureMs=$clock.ElapsedMilliseconds
+    $script:Ambi.frames++
+    $script:Ambi.error=$null
+    $script:Ambi.at=Get-Date -Format 'HH:mm:ss'
+    $colors=@(foreach($sample in $grid){ConvertTo-Hex $sample})
+    $script:Ambi.left=$colors[6];$script:Ambi.center=$colors[8];$script:Ambi.right=$colors[11];$script:Ambi.overall=$colors[15]
+    $script:ModeInfo=@{screenLeft=$colors[6];screenCenter=$colors[8];screenRight=$colors[11];screenOverall=$colors[15];captureMs=$script:Ambi.captureMs;frames=$script:Ambi.frames;palette=$colors}
+    $f=Copy-Frame $script:Frame
+    Set-CinemaFrame $f $st.surface $st.grid
+    $r=Send-Frame $f -KeyboardOnly:(!$st.links.body) -AllKeyboard -GamePlay $st.play
+    if($r.ExitCode -ne 0){throw '屏幕映射写灯失败'}
+    $st.play.first=$false
+    if($clock.ElapsedMilliseconds -gt 480){$st.slow++}else{$st.slow=0}
+    if($st.slow -ge 3){throw '取色或灯控响应较慢，已暂停'}
+}
+function Set-CinemaFrame($f,$surface,$positions){
+    foreach($key in $KbdLights){
+        $pos=$positions[[int]$key[1]]
+        $f["1:$($key[1])"]=$surface.At($pos[0],$pos[1])
+    }
+    if(!$script:ModeState.links -or $script:ModeState.links.body){Set-MediaBody $f $surface}
+}
+
+# The first frame still goes through Send-Frame to hand over native effects.
+# Subsequent A51 chassis writes run independently, with at most one in flight.
+function Step-MusicBody($st){
+    $dev=[int]$script:AA16250ChassisDev
+    if($dev -lt 0 -or $script:DeviceBindLocked -or $script:DryRun -or
+       $script:DeviceProfileId -ne 'a51' -or $script:AA16250KeyboardOnly -or $script:AA16250Cli -notlike '*.exe'){
+        throw '机身设备不可用'
+    }
+    $job=$st.bodyWrite
+    if($job){
+        $ms=$job.clock.ElapsedMilliseconds
+        if($job.dev -ne $dev -or $job.rebinds -ne $script:DeviceRebinds){throw '机身设备发生变化'}
+        if(!$job.process.HasExited -or !$job.stdout.IsCompleted -or !$job.stderr.IsCompleted){
+            if($ms -gt 1800){throw '机身写灯超时'}
+            return
+        }
+        $output=$job.stdout.Result+$job.stderr.Result
+        $ok=$job.process.ExitCode -eq 0 -and $output -notmatch '(?i)\berror\b|failed|device not found|invalid'
+        Close-LinkedWrite $job
+        $st.bodyWrite=$null
+        Register-LightResult @{ExitCode=([int](!$ok));Count=$job.count;Ms=$ms;Output=$output}
+        if(!$ok){throw '机身写灯失败'}
+        foreach($key in $job.frame.Keys){
+            $script:Frame[$key]=$job.frame[$key]
+            $script:Sent[$key]=$job.frame[$key]
+        }
+        $st.bodyLeds=$job.leds
+        if($ms -gt 245){$st.nextBody=(Get-Date).AddMilliseconds([math]::Min(1200.0,$ms*1.0))}
+    }
+    if((Get-Date) -lt $st.nextBody){return}
+    if($st.liveScan -and !(Test-MusicSample $st)){return}
+    $pending=@{}
+    Set-MediaBody $pending $st.surface
+    $cmds=[Collections.Generic.List[string]]::new()
+    $leds=@{}
+    foreach($id in 0..40){
+        $rgb=$pending["0:$id"]
+        if(!$rgb){throw '机身帧不完整'}
+        $hex=ConvertTo-Hex $rgb
+        $leds[[string]$id]=$hex
+        if(!$script:Sent.ContainsKey("0:$id") -or $hex -ne $st.bodyLeds[[string]$id]){
+            $cmds.Add("setone=$dev,$id,$($rgb -join ',')")
+        }
+    }
+    $st.nextBody=(Get-Date).AddMilliseconds(155)
+    if(!$cmds.Count){return}
+    $job=Start-LinkedWrite $cmds
+    $job.clock=[Diagnostics.Stopwatch]::StartNew()
+    $job.frame=$pending
+    $job.leds=$leds
+    $job.dev=$dev
+    $job.rebinds=$script:DeviceRebinds
+    $job.count=$cmds.Count
+    $st.bodyWrite=$job
+}
+
+function Step-Music {
+    $m=$script:PlaybackMeter
+    if(!$m -or $m.Error){throw "音量表已停止 $($m.Error)"}
+    if($m.Age -gt 1800){throw '音量表未及时响应'}
+    $st=$script:ModeState
+    if($st.liveScan -and !$st.play.first){
+        $now=$st.phaseClock.ElapsedMilliseconds
+        if($st.frameAt){
+            $gap=$now-$st.frameAt
+            if($gap -gt $st.timing.maxGapMs){$st.timing.maxGapMs=$gap}
+            if($gap -gt 250){
+                $st.timing.gaps++
+                Write-StudioLog "[音乐] 帧间隔 ${gap}ms，上一帧键盘 $($st.keyMs)ms，查询 $($st.scanJob.clock.ElapsedMilliseconds)ms"
+            }
+        }
+        $st.frameAt=$now
+    }
+    if($st.spectrum){
+        $f=Copy-Frame $script:Frame
+        Set-SpectrumFrame $f $st $m
+        if($st.waveKeys){Set-WaveShortcutFrame $f $st.waveKeys}
+    } else {
+        $st.level=Get-MusicLevel ($m.TakePeak()/1000.0) $st.level
+        $band=[int][math]::Round(24*$st.level)
+        if($st.band -eq $band -and !$script:ModeDirty){return}
+        $script:ModeInfo=@{level=[int]($st.level*100);color=$st.color;source='默认播放设备'}
+        $st.band=$band
+        $f=Copy-Frame $script:Frame
+        $color=Scale-Rgb $st.rgb (0.035+0.965*$band/24)
+        Set-FrameZone $f 'keyboard_all' $color
+        if($st.links.body -or $st.links.aw510k -or $st.links.aw610m -or $st.links.aw620m -or $st.links.aw520h){
+            $st.surface=[Ymcc.Surface]::new([int[][]]((,$color)*18))
+        }
+    }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $streamBody=$st.links.body -and $st.spectrum -and !$st.play.first -and $st.play.strictFrame -and $script:AA16250Cli -like '*.exe'
+    $bodyDue=$st.links.body -and !$streamBody -and (!$st.spectrum -or !$st.nextBody -or (Get-Date) -ge $st.nextBody)
+    if($bodyDue){
+        Set-MediaBody $f $st.surface
+        # Keep the preview on the last chassis frame while the faster keys advance.
+        $st.bodyLeds=@{}
+        foreach($id in 0..40){
+            if($f.ContainsKey("0:$id")){$st.bodyLeds[[string]$id]=ConvertTo-Hex $f["0:$id"]}
+        }
+        $st.nextBody=(Get-Date).AddMilliseconds(245)
+    }
+    $r=Send-Frame $f -KeyboardOnly:(!$bodyDue) -AllKeyboard -GamePlay $st.play
+    if($r.BindingWait){
+        if(!$st.bindWait){
+            if($st.play.first){throw '无法确认设备，未启动联动'}
+            $st.bindWait=[Diagnostics.Stopwatch]::StartNew()
+            Stop-LinkedWrites $st
+            $st.workers=@{}
+            $st.deviceSample=$null
+            $st.play.device=$null
+            $st.play.first=$true
+            $st.play.started=$false
+            $st.nextBody=[datetime]::MinValue
+            $st.links.notice='正在重新确认设备，已暂停写灯'
+        }
+        if($st.bindWait.ElapsedMilliseconds -ge 5000){throw '设备列表多次读取失败'}
+        return
+    }
+    if($r.ExitCode -ne 0 -or $script:KbdDev -lt 0){throw '整帧写灯失败'}
+    if($st.bindWait){
+        $st.bindWait=$null
+        $st.links.notice=[string]$st.links.bodyNotice
+        Write-StudioLog '[音乐] 已重新确认设备并恢复联动'
+    }
+    $elapsed=$clock.ElapsedMilliseconds
+    if($st.liveScan -and !$st.play.first){
+        $st.keyMs=$elapsed
+        if($elapsed -gt $st.timing.maxKeyMs){$st.timing.maxKeyMs=$elapsed}
+    }
+    if($streamBody -and !$st.hidOnly){
+        try{Step-MusicBody $st}
+        catch{
+            $st.links.bodyNotice="机身联动已暂停 · $_"
+            $st.links.notice=$st.links.bodyNotice
+            $st.links.body=$false
+            Stop-MusicBody $st
+            Write-StudioLog "[音乐] $($st.links.notice)"
+        }
+    }
+    if($bodyDue -and $elapsed -gt 145){
+        $st.nextBody=(Get-Date).AddMilliseconds([math]::Min(1500.0,2.0*$elapsed))
+        if(!$st.bodySlow){Write-StudioLog "[音乐] 机身帧 ${elapsed}ms，降低机身发送频率"}
+        $st.bodySlow=$true
+    }elseif($bodyDue){$st.bodySlow=$false}
+    if(!$st.play.first -and $elapsed -gt 190 -and (!$bodyDue -or $elapsed -gt 650)){$st.slow++}else{$st.slow=0}
+    $st.play.first=$false
+    if($st.slow -ge 3 -or $elapsed -gt 1800){throw "灯控响应较慢，已暂停（${elapsed}ms，含机身=$bodyDue）"}
+}
+$script:HeartModule=Join-Path $here 'YMCC-Heart.ps1'
+$script:HeartLoaded=Test-Path -LiteralPath $script:HeartModule
+if($script:HeartLoaded){. $script:HeartModule}
+function Test-HeartAvailable {
+    return ($script:HeartLoaded -and $script:DeviceProfileId -eq 'a51' -and $script:HwProfile.detected -and
+        $script:HasTouchpad -and !$script:DryRun -and !$script:DeviceBindLocked -and $script:KbdDev -ge 0 -and
+        $script:AA16250ChassisDev -ge 0 -and (Get-PcInfo).model -match '\bAA16250\b' -and
+        (Test-RainbowKeyboardListed) -and (Test-RainbowChassisListed))
+}
+$ModeIntervalMs = @{ anim_heart=0; music=115; shortcuts = 60; idle = 1000; hardware_bar = 1500; ambilight = 300; anim_scanner = 0; anim_wave = 0; timer = 200; app_auto = 1000; lol_live = 500; skill_watcher = 150; wow_beacon = 120; custom_keys = 1000 }
+$ValidModes = @('idle','anim_heart','music','shortcuts','hardware_bar','ambilight','anim_scanner','anim_wave','timer','app_auto','lol_live','skill_watcher','wow_beacon','custom_keys')
+
+function Start-Mode([string]$mode, $opts, [string]$MicSession='') {
     if ($ValidModes -notcontains $mode) { throw "未知模式：$mode（可用：$($ValidModes -join ', ')）" }
+    if($mode -eq 'anim_heart'){
+        if($script:Mode -eq 'anim_heart'){return}
+        $heart=New-HeartSession
+    }
     if ($script:DeathRun) { Stop-DeathCurtain -Restore }
     $script:FxQueue.Clear()
     $prev = $script:Mode
+    $cinema=$mode -eq 'ambilight' -and $script:DeviceProfileId -eq 'a51' -and !$script:DryRun
+    if($cinema -or $mode -eq 'music'){
+        if(!('Ymcc.Surface' -as [type])){Add-Type -Path (Join-Path $here 'MediaSurface.cs') -ErrorAction Stop}
+        $links=New-MediaLinks $opts $cinema
+        if($links.body -and (!$script:HasChassis -or $script:AA16250ChassisDev -lt 0)){throw '机身控制器不可用，请选择仅键盘'}
+    }
+    if($cinema){
+        if($script:DeviceBindLocked -or $script:KbdDev -lt 0){throw '无法确认内置键盘'}
+        if(!('Ymcc.Cinema' -as [type])){Add-Type -Path (Join-Path $here 'Cinema.cs') -ReferencedAssemblies System.Drawing -ErrorAction Stop}
+        $dev=Resolve-RainbowKeyboard
+        if(!$dev.Supported -or $dev.Index -ne $script:KbdDev){throw '无法确认内置键盘整帧接口'}
+    }
+    if($mode -eq 'music'){
+        $variant=Get-Prop $opts 'variant'
+        $waveKeys=$null
+        if($variant -eq 'waveform'){
+            if($prev -eq 'shortcuts' -and $script:ShortcutApp){
+                $waveKeys=New-WaveShortcut (Get-ShortcutApp $script:ShortcutApp)
+            }elseif($prev -eq 'music'){$waveKeys=$script:ModeState.waveKeys}
+        }
+        $spectrum=$variant -in 'spectrum','waveform'
+        $reuse=$prev -eq 'music' -and $script:ModeState.spectrum -eq $spectrum -and $script:PlaybackMeter -and !$script:PlaybackMeter.Error
+        if($script:DeviceProfileId -ne 'a51' -or $script:KbdDev -lt 0 -or $script:DeviceBindLocked -or $script:DryRun){throw '音乐律动暂支持 A51 16 寸内置键盘'}
+        $rgb=ConvertTo-Rgb ([string](Get-Prop $opts 'color'))
+        if(!('Ymcc.PlaybackMeter' -as [type])){Add-Type -Path (Join-Path $here 'PlaybackMeter.cs') -ErrorAction Stop}
+        $dev=Resolve-RainbowKeyboard
+        if(!$dev.Supported -or $dev.Index -ne $script:KbdDev){throw '无法确认内置键盘整帧接口'}
+        $st=$script:ModeState
+        $attach=$MicSession -and (!$reuse -or !$st.micSession)
+        if($MicSession -and $st.micSession -and $MicSession -cne $st.micSession){throw '麦克风已在其他页面联动'}
+        if($attach){
+            $inputId=Get-InternalArray
+            try{[Ymcc.PlaybackMeter]::CheckInput($inputId)}
+            catch{throw $_.Exception.GetBaseException().Message}
+        }
+        if(!$reuse){
+            if($prev -eq 'music'){Stop-PlaybackMeter}
+            $script:PlaybackMeter=[Ymcc.PlaybackMeter]::new([bool]$spectrum)
+        }
+        if($attach){
+            try{$script:PlaybackMeter.EnableInput($inputId)}
+            catch{
+                if(!$reuse){Stop-PlaybackMeter}
+                throw $_.Exception.GetBaseException().Message
+            }
+        }elseif($reuse -and !$MicSession -and $st.micSession){Stop-MusicMic}
+        # With only the input toggled, keep the existing rainbow clock and all device workers.
+        if($attach -and $reuse -and $variant -eq $script:ModeOpts.variant -and
+           ($spectrum -or $st.color -eq (ConvertTo-Hex $rgb)) -and
+           $links.body -eq $st.links.body -and $links.aw510k -eq $st.links.aw510k -and $links.aw610m -eq $st.links.aw610m -and
+           $links.aw620m -eq $st.links.aw620m -and $links.aw520h -eq $st.links.aw520h){
+            $st.micSession=$MicSession
+            $st.micNotice=''
+            $script:ModeInfo.Remove('micNotice')
+            Update-MusicSources
+            return
+        }
+        $script:ActivePreset=$null
+    } elseif($prev -eq 'music'){Stop-PlaybackMeter}
     if ($prev -ne $mode) { $script:PrevMode = $prev }
     if ($mode -eq 'skill_watcher' -and $prev -eq 'custom_keys') {
         # 记下进入联动前键盘上的单键配色，联动中保存技能位重新铺底图时也用它
         $curKeys = Get-KeyboardKeyMap
         if (Test-KeyColorsLit $curKeys) { $script:LastKeyColors = $curKeys }
+    }
+    if($script:ModeState.workers -or $script:ModeState.bodyWrite -or $script:ModeState.scanJob){Stop-LinkedWrites $script:ModeState}
+    if($prev -eq 'anim_heart' -and !$script:ModeState.failed){
+        try{Complete-HeartUpload $script:ModeState}catch{Write-StudioLog '切换时触摸板写入未完成'}
     }
     $script:Mode = $mode
     $script:ModeOpts = @{}
@@ -1788,6 +2911,29 @@ function Start-Mode([string]$mode, $opts) {
     $script:ModeDirty = $true
     $script:ModeInfo = [ordered]@{}
     $script:NextTick = [datetime]::MinValue
+    if($mode -eq 'anim_heart'){
+        $script:ModeState=$heart
+        $script:ModeInfo.resumeMusic=[bool]$heart.resume
+        $script:ActivePreset=$null
+    }
+    if($cinema){
+        $targets=@{}
+        foreach($l in $AllLights){$targets["$($l[0]):$($l[1])"]=$true}
+        $script:ModeState=@{links=$links;cinema=$true;grid=(New-MediaGrid);slow=0;play=@{targets=$targets;first=$true;device=$dev}}
+        $script:ActivePreset=$null
+    }
+    if ($mode -eq 'music') {
+        $targets=@{}
+        foreach($key in $KbdLights){$targets["1:$($key[1])"]=$true}
+        if($links.body){foreach($l in $AllLights){$targets["$($l[0]):$($l[1])"]=$true}}
+        $script:ModeState=@{micSession=$MicSession;phaseClock=[Diagnostics.Stopwatch]::StartNew();links=$links;spectrum=$spectrum;waveform=($variant -eq 'waveform');grid=(New-MediaGrid);rgb=$rgb;color=(ConvertTo-Hex $rgb);level=0.0;band=-1;slow=0;play=@{targets=$targets;first=$true;device=$dev;strictFrame=$true}}
+        if($waveKeys){$script:ModeState.waveKeys=$waveKeys}
+        if($spectrum -and $script:AA16250Cli -like '*.exe' -and !(Get-RainbowTestHid)){
+            $script:ModeState.liveScan=$true
+            $script:ModeState.guardHid=$true
+            $script:ModeState.timing=@{checks=0;late=0;maxScanMs=0;maxGapMs=0;gaps=0;maxKeyMs=0}
+        }
+    }
     if ($mode -eq 'lol_live') { Reset-LolState }
     if ($mode -eq 'timer') {
         $sec = 60
@@ -1827,6 +2973,7 @@ function Step-HardwareBar {
 }
 
 function Step-Ambilight {
+    if($script:ModeState.cinema){Step-Cinema;return}
     try { $c = Get-ScreenColors } catch { $script:Ambi.error = "$_"; Write-StudioLog "屏幕取色失败：$_"; return }
     $left = Boost-Color $c.left; $center = Boost-Color $c.center; $right = Boost-Color $c.right; $all = Boost-Color $c.all
     $f = New-Frame
@@ -2298,12 +3445,15 @@ function Step-Mode {
     if ($script:DeathRun -and $script:Mode -notin @('lol_live','skill_watcher')) { return }
     if ((Get-Date) -lt $script:NextTick) { return }
     $script:ModeTicks++
+    $tickStart=Get-Date
     try {
         switch ($script:Mode) {
+            'music' { Step-Music }
             'hardware_bar' { Step-HardwareBar }
             'ambilight'    { Step-Ambilight }
             'anim_scanner' { Step-Scanner }
             'anim_wave'    { Step-Wave }
+            'anim_heart'   { Step-Heart }
             'timer'        { Step-Timer }
             'app_auto'     { Step-AppAuto }
             'lol_live'     { Step-LolLive }
@@ -2312,10 +3462,47 @@ function Step-Mode {
             'custom_keys'  { Step-CustomKeys }
             'shortcuts'    { Step-Shortcuts }
         }
-    } catch { Write-StudioLog "[模式 $($script:Mode)] 出错：$_"; $script:ModeInfo.error = "$_" }
+        if($script:ModeState.links -and $script:Mode -in 'music','ambilight'){
+            $st=$script:ModeState
+            $script:ModeInfo.links=$st.links
+            if($st.micSession -or $st.micNotice){Update-MusicSources}
+            if($st.timing){$script:ModeInfo.timing=$st.timing}
+            if($st.bindWait){
+                $script:NextTick=(Get-Date).AddMilliseconds(160)
+                return
+            }
+            if($st.links.aw510k -or $st.links.aw610m -or $st.links.aw620m -or $st.links.aw520h){
+                Send-LinkedAccessories $st
+            }
+            if($st.links.body -and $script:Mode -eq 'music'){
+                $script:ModeInfo.bodyLeds=$st.bodyLeds
+            }
+        }
+    } catch {
+        $reason="$_"
+        Write-StudioLog "[模式 $($script:Mode)] 出错：$reason"
+        if($script:Mode -eq 'ambilight'){Start-Mode 'idle' $null; $reason="屏幕映射已停止 · $reason"}
+        if($script:Mode -eq 'music'){Start-Mode 'idle' $null; $reason="音乐律动已停止 · $reason"}
+        if($script:Mode -eq 'anim_heart'){
+            $script:ModeState.failed=$true
+            Start-Mode 'idle' $null
+            $reason="怦然心动已停止 · $reason"
+        }
+        $script:ModeInfo.error=$reason
+    }
     $script:ModeDirty = $false
     $iv = [int]$ModeIntervalMs[$script:Mode]
-    $script:NextTick = (Get-Date).AddMilliseconds($iv)
+    # Schedule from frame start. Never accumulate work after a slow device call.
+    if($script:Mode -eq 'anim_heart'){
+        $st=$script:ModeState
+        $ms=[math]::Min([double]$st.nextKey,[double]$st.nextPad)-$st.clock.ElapsedMilliseconds
+        $script:NextTick=(Get-Date).AddMilliseconds([math]::Max(0.0,$ms))
+    }elseif($script:Mode -eq 'ambilight' -and $script:ModeState.cinema){
+        $script:NextTick=$tickStart.AddMilliseconds(108)
+    }elseif($script:Mode -eq 'music' -and $script:ModeState.spectrum){
+        $interval=if($script:ModeInfo.level){40}else{74}
+        $script:NextTick=$tickStart.AddMilliseconds($interval)
+    }else{$script:NextTick=(Get-Date).AddMilliseconds($iv)}
 }
 
 # ---------------- 游戏状态推送（Valve GSI） ----------------
@@ -3468,6 +4655,7 @@ function Get-HardwareInfo {
         keyboard_leds = $(if ($script:DeviceProfileId -eq 'g16_7630') { $G16KeyIds.Count } else { @($KbdLights).Count })
         chassis_leds = $(if ($script:HasChassis) { @($ZoneLights['chassis_all']).Count } else { 0 })
         rear_bar_leds = $(if ($script:HasChassis) { @($ZoneLights['rear_bar']).Count } else { 0 })
+        visible_keys = $(if($script:DeviceProfileId -eq 'a51' -and (Get-PcInfo).model -match '\bAA16250\b' -and (Test-RainbowKeyboardListed)){84})
         no_light_ids = $(if ($script:DeviceProfileId -eq 'g16_7630') { @(105, 107, 110) } else { @() })
         absent_ids = $(if ($script:DeviceProfileId -eq 'g16_7630') { @($G16MissingIds) } else { @() })
         twin_leds = $twin
@@ -3566,6 +4754,317 @@ function ConvertTo-ModifierMask($mods) {
 }
 
 # 键名 -> 当前机型键盘灯号（内部帧统一用设备 1；G16 双灯珠由下发层自动镜像）
+# AW510K 04F2:1830，来自随包 AlienFX Tools Mappings/devices.csv。跳过无名称的 21。
+function Get-Aw510Keys {
+    if (!$script:Aw510Keys) {
+        $script:Aw510Keys = @{
+            '0'=89; '1'=161; '2'=153; '3'=145; '4'=137; '5'=129; '6'=121; '7'=113
+            '8'=105; '9'=97; 'Num -'=1; 'Num 9'=10; '.'=100; 'Right Alt'=101; 'F6'=104; 'I'=106
+            'K'=107; ','=108; 'Num 6'=11; 'F5'=112; 'U'=114; 'J'=115; 'M'=116; 'Num 3'=12
+            'Y'=122; 'H'=123; 'N'=124; 'F4'=128; 'Num Del'=13; 'T'=130; 'G'=131; 'B'=132
+            'Space'=133; 'F3'=136; 'R'=138; 'F'=139; 'V'=140; 'F2'=144; 'E'=146; 'D'=147
+            'C'=148; 'F1'=152; 'W'=154; 'S'=155; 'X'=156; 'Q'=162; 'A'=163; 'Z'=164
+            'Left Alt'=165; 'Num /'=17; 'Esc'=176; '`'=177; 'Tab'=178; 'Num 8'=18; 'Left Shift'=180; 'Left Ctrl'=181
+            'Num 5'=19; 'Num 2'=20; 'Volume Key'=24; 'Num Lock'=25; 'Num 7'=26; 'Num 4'=27; 'Num 1'=28; 'Num 0'=29
+            'Num +'=3; 'Pause'=32; 'Right'=37; 'Scroll Lock'=40; 'Home'=41; 'End'=42; 'Up'=44; 'Down'=45
+            'Prnt Scrn'=48; 'Insert'=49; 'Num Enter'=5; 'Delete'=50; 'Left'=53; 'F12'=56; 'Backspace'=57; 'F11'=64
+            '\'=66; 'Enter'=67; 'ALIENWARE'=7; 'F10'=72; '='=73; ']'=74; 'Right Shift'=76; 'Right Ctrl'=77
+            'F9'=80; '-'=81; '['=82; ''''=83; 'Application'=85; 'F8'=88; 'Num *'=9; 'P'=90
+            ';'=91; '/'=92; 'FN'=93; 'F7'=96; 'O'=98; 'L'=99; 'Win'=173; 'CapsLock'=179
+            'PageUp'=33; 'PageDown'=34;
+        }
+    }
+    return $script:Aw510Keys
+}
+
+function Get-AccessoryTargets($devices) {
+    $out = @{}
+    $specs=@(@('aw510k',1266,6192),@('aw610m',1121,20160))
+    foreach ($item in $script:Community.Values) {
+        $specs+=,@($item.data.id,$item.data.vid,$item.data.pid)
+    }
+    foreach ($spec in $specs) {
+        $hits = @($devices | Where-Object { $_.Vid -eq $spec[1] -and $_.Pid -eq $spec[2] })
+        if ($hits.Count -ne 1) { continue }
+        $idx = $hits[0].Index
+        if (@($devices | Where-Object Index -eq $idx).Count -eq 1) { $out[$spec[0]] = [int]$idx }
+    }
+    return $out
+}
+
+$script:AccessoryColors = @{ aw510k=@{}; aw610m=@{} }
+# AW620M 与 AW520H 使用独立的戴尔接口，不进入按设备编号写入的队列。
+# 仅这个版本验证过临时播放语义。组件缺失或改变时保留 USB 识别。
+# 后台启动的 Windows PowerShell 可能无法自动加载 Get-FileHash。
+# 直接读文件验证已确认临时播放语义的 DLL，缺失或版本变化时禁用接口。
+function Test-Aw620Plugin([string]$file, [string]$expected) {
+    $stream = $null
+    $sha = $null
+    try {
+        $stream = [IO.File]::OpenRead($file)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+        return $actual -ceq $expected
+    } catch { return $false }
+    finally {
+        if ($stream) { $stream.Dispose() }
+        if ($sha) { $sha.Dispose() }
+    }
+}
+
+function Get-Aw620Host {
+    $pf=[Environment]::GetFolderPath('ProgramFiles')
+    $standard=Join-Path $pf 'PowerShell\7\pwsh.exe'
+    $localHost=Join-Path $here 'aw620-host.local.txt'
+    $candidates=@($standard)
+    if ([IO.File]::Exists($localHost)) {
+        try { $candidates+=[IO.File]::ReadAllText($localHost).Trim() } catch {}
+    }
+    foreach ($candidate in $candidates) {
+        try {
+            if (!$candidate.StartsWith(($pf+'\'),[StringComparison]::OrdinalIgnoreCase) -or
+                $candidate -match '(^|[\\/])\.\.([\\/]|$)' -or [IO.Path]::GetFileName($candidate) -ne 'pwsh.exe' -or
+                ![IO.File]::Exists($candidate)) { continue }
+            $file=[IO.FileInfo]::new($candidate)
+            if ($script:Aw620HostPath -eq $file.FullName -and $script:Aw620HostTime -eq $file.LastWriteTimeUtc) {
+                return $file.FullName
+            }
+            $ver=$file.VersionInfo
+            if ($ver.FileMajorPart -ne 7 -or $ver.FileMinorPart -lt 6) { continue }
+            # Windows PowerShell 作为子进程时有可能继承其他主机的模块目录。
+            Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+            $sig=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $file.FullName -ErrorAction Stop
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') { continue }
+            $script:Aw620HostTime=$file.LastWriteTimeUtc
+            $script:Aw620HostPath=$file.FullName
+            return $file.FullName
+        } catch { continue }
+    }
+}
+
+function Get-Aw620Setup([string]$model='aw620m') {
+    if($model -cnotin 'aw620m','aw520h'){return}
+    if ($script:DryRun -or $script:DeviceBindLocked -or $script:AA16250Cli -notlike '*.exe') { return }
+    $base = [Environment]::GetFolderPath('ProgramFiles')
+    $fx = Join-Path $base 'Alienware\Alienware Command Center\Subsystems\FX\SubAgent'
+    $vendor = Join-Path $base 'Alienware\AWCCPlugins\FXSubSystem\FXDevicePlugins\Dell.Gaming.Peripherals'
+    $setup = @{
+        cli = Get-Aw620Host
+        helper = Join-Path $fx 'AWCC.Win32.Helper.dll'
+        plugin = Join-Path $vendor 'AW620M_VID_413C_PID_302D.dll'
+        core = Join-Path $vendor 'AWCC.FX.Core.dll'
+        src = Join-Path $here 'AW620MBridge.ps1'
+    }
+    $hash='B8499AA531AA34DE8C735B54ADDDED98AAC5DF7F8656B33F24FB079DA319BB2F'
+    if($model -ceq 'aw520h'){
+        $setup.plugin=Join-Path $vendor 'AW520H_VID_413C_PID_A519.dll'
+        $hash='0CBD52EAF7E98F763AB1C7BF1410D79EF32864955BDA85F99AFF01280F6670E8'
+    }
+    foreach ($path in $setup.Values) { if (![IO.File]::Exists($path)) { return } }
+    if (!(Test-Aw620Plugin $setup.plugin $hash)) { return }
+    return $setup
+}
+
+function New-Aw620Plan($body) {
+    if ($body.model -isnot [string] -or $body.model -cnotin 'aw620m','aw520h' -or $body.zone -isnot [string]) { throw '型号或灯区不匹配' }
+    if ($body.zone -ceq 'inspect') { return @{args='inspect'; inspect=$true;model=$body.model} }
+    if ($body.model -ceq 'aw520h' -and $body.zone -cne 'all'){throw 'AW520H 仅支持整组徽标灯'}
+    $zone = [string]$body.zone
+    $color = [string]$body.color
+    $effect = [string]$body.effect
+    if ($zone -cnotin 'all','1','2','3' -or $effect -cnotin 'Color','Breathing','Pulse','Spectrum' -or $color -cnotmatch '\A#[0-9a-fA-F]{6}\z') { throw '外设灯区、灯效或色值无效' }
+    return @{model=$body.model;args="apply $zone $($color.Substring(1)) $effect";zone=$zone;effect=$effect;color=$color.ToUpperInvariant()}
+}
+
+function Start-Aw620Process($job) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.CreateNoWindow = $true
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.FileName = $job.paths.cli
+    $psi.Arguments = '-NoProfile -NonInteractive -File "' + $job.paths.src + '" ' + $job.plan.args + ' -Model ' + $job.plan.model
+    $job.process = [Diagnostics.Process]::Start($psi)
+    $job.out = $job.process.StandardOutput.ReadToEndAsync()
+    $job.err = $job.process.StandardError.ReadToEndAsync()
+}
+
+function Close-Aw620Request {
+    $job = $script:Aw620Request
+    if (!$job) { return }
+    $script:Aw620Request = $null
+    if ($job.process) {
+        try { if (!$job.process.HasExited) { $job.process.Kill() } } catch {}
+        $job.process.Dispose()
+    }
+}
+
+function Start-Aw620Request($ctx, $body) {
+    if ($script:Aw620Request) { Send-Json $ctx @{ok=$false;error='外设正在检测或应用，请稍后再试'} 409; return }
+    try {
+        $plan = New-Aw620Plan $body
+        if($script:ModeState.links -and $script:ModeState.links[$plan.model]){throw '正在进行影音联动，请先从联动范围移除此设备'}
+        $paths = Get-Aw620Setup $plan.model
+        if (!$paths) { throw '未找到匹配的戴尔设备组件或运行环境，未写灯' }
+        $script:Aw620Request = @{
+            clock = [Diagnostics.Stopwatch]::StartNew()
+            ctx = $ctx; plan = $plan; paths = $paths
+        }
+        Start-Aw620Process $script:Aw620Request
+    } catch {
+        Close-Aw620Request
+        Send-Json $ctx @{ok=$false;error=$_.Exception.Message}
+    }
+}
+
+# 每次手动应用单独执行，主循环仅查询任务状态，不等外设响应。
+function Step-Aw620Request {
+    $job = $script:Aw620Request
+    if (!$job) { return }
+    $code = -1
+    $plan=$job.plan
+    $model=$plan.model
+    $label=$model.ToUpperInvariant()
+    try {
+        if (!$job.process.HasExited) {
+            if ($job.clock.ElapsedMilliseconds -gt 7500) { throw "$label 响应超时，未自动重试" }
+            return
+        }
+        $code = $job.process.ExitCode
+        switch ($code) {
+            0 { }
+            11 { if($model -eq 'aw520h'){throw '请通过 USB 连接 AW520H 后刷新'};throw '未连接到 620M，请移动鼠标后刷新' }
+            16 { throw "检测到多个 $label，无法唯一定位，未写灯" }
+            12 { throw "$label 组件或灯区不匹配，未写灯" }
+            13 { throw "戴尔组件未接受 $label 灯效" }
+            15 { throw "$label 需要可用的 PowerShell 7.6 或更高版本" }
+            default { throw "$label 接口不可用，请检查戴尔组件和 PowerShell 运行环境" }
+        }
+        if (!$plan.inspect) {
+            if (!$script:AccessoryColors[$model]) { $script:AccessoryColors[$model]=@{} }
+            $ids = if ($model -eq 'aw520h') {'1'} elseif($plan.zone -eq 'all') { '1','2','3' } else { $plan.zone }
+            foreach ($id in $ids) {
+                if ($plan.effect -eq 'Spectrum') { $script:AccessoryColors[$model].Remove($id) }
+                else { $script:AccessoryColors[$model][$id]=$plan.color }
+            }
+            Write-StudioLog "[外设] $label 临时效果 $($plan.effect) 区域 $($plan.zone)"
+        }
+        $reply = @{ok=$true; model=$model; colors=$script:AccessoryColors; inspected=[bool]$plan.inspect}
+    } catch {
+        $reply=@{ok=$false;error=$_.Exception.Message;offline=($code -eq 11)}
+        Write-StudioLog "[外设] $label 返回 $code，$($reply.error)"
+    }
+    Close-Aw620Request
+    try { Send-Json $job.ctx $reply } catch { Write-StudioLog '[外设] 外设页面已关闭' }
+}
+
+# 仅供页面显示。联动中的后台任务负责刷新设备，页面不可重复查询阻塞灯效。
+# 探测、写入始终独立重新验证目标，不从这里取设备编号。
+function Get-InventoryStatus {
+    $st=$script:ModeState
+    if (!$st.liveScan) { return Read-HardwareStatus }
+    $sample=$st.deviceSample
+    if ($sample -and $sample.Ok -and $script:DeviceReadOk -and $sample.rebinds -eq $script:DeviceRebinds -and
+        $sample.clock -and $sample.clock.ElapsedMilliseconds -lt $script:DeviceCheckIntervalMs) {
+        return @{Ok=$true;Text=$sample.Text}
+    }
+    return @{Ok=$false;Text='';Error='正在重新确认设备'}
+}
+
+function Get-PresentAccessoryUsb {
+    if(!$script:DryRun -and $script:AA16250Cli -like '*.exe' -and !(Get-RainbowTestHid)){
+        try{
+            Initialize-RainbowHid
+            return [YmccRainbowHid]::PresentUsb()
+        }catch{Write-StudioLog "[外设] USB 列表不可用，改用 CIM：$_"}
+    }
+    Get-CimInstance Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%VID_413C&PID_A519%' OR PNPDeviceID LIKE 'USB%VID_0461&PID_4E9D%' OR PNPDeviceID LIKE 'USB%VID_413C&PID_302D%'" -OperationTimeoutSec 2 -ErrorAction Stop | Where-Object Present | ForEach-Object { $_.PNPDeviceID }
+}
+function Get-AccessoryInfo {
+    $rd = Get-InventoryStatus
+    $devices = Get-HardwareDeviceList $rd.Text
+    $targets = @{}
+    if ($rd.Ok) { $targets = Get-AccessoryTargets $devices }
+    $usb = @()
+    $known = $true
+    try {
+        $usb = @(Get-PresentAccessoryUsb)
+    } catch { $known = $false }
+    $mouse620 = @($usb -match 'VID_413C&PID_302D').Count -gt 0 -or @($devices | Where-Object { $_.Vid -eq 16700 -and $_.Pid -eq 12333 }).Count -gt 0
+    $headset = @($usb -match 'VID_413C&PID_A519').Count -gt 0 -or @($devices | Where-Object { $_.Vid -eq 16700 -and $_.Pid -eq 42265 }).Count -gt 0
+    return @{ok=$true; keyboard=$targets.ContainsKey('aw510k'); mouse=$targets.ContainsKey('aw610m')
+        catalog=@(foreach ($entry in $script:Community.Values){$entry.data})
+        keyboards=@(foreach ($id in $targets.Keys) { if ($script:Community -and $script:Community[$id]) { $script:Community[$id].data } })
+        colors=$script:AccessoryColors; otherMouse=(@($usb -match 'VID_0461&PID_4E9D').Count -gt 0); headset=$headset; dellMedia=$true; aw520Bridge=($headset -and [bool](Get-Aw620Setup 'aw520h')); mouse620=$mouse620; aw620Bridge=($mouse620 -and [bool](Get-Aw620Setup)); known=$known; statusOk=$rd.Ok}
+}
+
+function New-AccessoryColors([string]$model,[string]$zone,[string]$hex,$keyIds=$null,[string]$profileId="") {
+    $colors = @{}
+    if ($model -eq 'aw610m') {
+        # 0461:4EC0 APIv7 实测通道 0、1 都改变整鼠。body 兼容运行中的旧服务。
+        if ($zone -in 'all','body') { $colors[0] = $hex }
+        if ($zone -eq 'logo') { throw '610M 当前仅支持整鼠同色，请刷新页面' }
+    } elseif ($model -eq 'aw510k' -or ($script:Community -and $script:Community[$model])) {
+        if ($model -eq 'aw510k') { $map=Get-Aw510Keys; $allowed=@($map.Values) }
+        else { $allowed=$script:Community[$model].ids }
+        if ($zone -eq 'keys') {
+            if ($keyIds -isnot [array] -or !$keyIds.Count -or $keyIds.Count -gt $allowed.Count) { throw '请先选择键帽' }
+            foreach ($keyId in $keyIds) {
+                if (($keyId -isnot [int] -and $keyId -isnot [long]) -or $allowed -notcontains $keyId) { throw '无效的键盘灯号' }
+                $colors[[int]$keyId] = $hex
+            }
+        }
+        if ($zone -eq 'logo' -and $model -eq 'aw510k') { $colors[$map.ALIENWARE] = $hex }
+        if ($zone -eq 'all') { foreach ($id in $allowed) { $colors[$id] = $hex } }
+        if ($zone -in 'shortcuts','profile') {
+            if ($zone -eq 'shortcuts') {
+                if ($script:Mode -ne 'shortcuts') { throw '先在首页选择快捷键预设' }
+                $profileId = $script:ShortcutApp
+            }
+            if (!$script:ShortcutDoc) { Read-ShortcutDoc }
+            $app = Get-ShortcutApp $profileId
+            if (!$app) { throw '未找到快捷键预设' }
+            $layout = Build-ShortcutLayout $app 0 $model
+            foreach ($id in $allowed) { $colors[$id] = $script:ShortcutDoc.base_color }
+            foreach ($id in $layout.keys.Keys) { $colors[[int]$id] = $layout.keys[$id] }
+        }
+    }
+    if (!$colors.Count) { throw '不支持这个外设或灯区' }
+    return $colors
+}
+
+function Set-AccessoryColor($body) {
+    try {
+        if ($script:DryRun -or $script:DeviceBindLocked) { throw '模拟模式不写外设' }
+        $model = [string]$body.model
+        if($script:ModeState.links -and $model -in 'aw510k','aw610m' -and $script:ModeState.links[$model]){throw '请先在首页取消该设备联动'}
+        $colors = New-AccessoryColors $model ([string]$body.zone) ([string]$body.color) $body.keys ([string]$body.app)
+        $payloads = foreach ($id in $colors.Keys) {
+            $rgb = ConvertTo-Rgb $colors[$id]
+            "$id,$($rgb -join ',')"
+        }
+        # 不接受客户端设备号。颜色准备完成后重新枚举，拒绝缺失、重复和无法解析的设备。
+        $rd = Read-HardwareStatus
+        if (!$rd.Ok) { throw '读取设备列表失败，未写灯' }
+        if($model -eq 'darfon53936' -and $script:IsM16R1 -and !(Test-M16Keyboard $rd.Text)){throw 'm16 R1 键盘接口未确认'}
+        $targets = Get-AccessoryTargets (Get-HardwareDeviceList $rd.Text)
+        if (!$targets.ContainsKey($model)) { throw '找不到唯一匹配的外设，请检查连接再刷新' }
+        $idx = $targets[$model]
+        $commands = @($payloads | ForEach-Object { "setone=$idx,$_" })
+        if($script:NativeExternal -and $script:NativeExternal[$model]){$commands=@("setglobal=$idx,0,1")+$commands}
+        $result = & $script:AA16250Cli @commands 2>&1
+        if ($LASTEXITCODE -ne 0 -or ($result -join ' ') -match '(?i)\berror\b|failed|device not found|invalid') { throw '灯控程序未能完成外设写入' }
+        if($script:NativeExternal){$script:NativeExternal.Remove($model)}
+        if($script:NativePreview){$script:NativePreview.Remove($model)}
+        Write-StudioLog "[外设] $model $($body.zone) $($commands.Count) 灯"
+        if (!$script:AccessoryColors.ContainsKey($model)) { $script:AccessoryColors[$model]=@{} }
+        foreach ($id in $colors.Keys) {
+            $script:AccessoryColors[$model][[string]$id] = ConvertTo-Hex (ConvertTo-Rgb $colors[$id])
+        }
+        return @{ok=$true; count=$colors.Count; colors=$script:AccessoryColors}
+    } catch { return @{ok=$false; error=$_.Exception.Message} }
+}
+
 function Get-ShortcutKeyIds([string]$key, [string]$profile = '') {
     if (-not $profile) { $profile = [string]$script:DeviceProfileId }
     $k = ([string]$key).Trim()
@@ -3581,6 +5080,19 @@ function Get-ShortcutKeyIds([string]$key, [string]$profile = '') {
         $canon = @('Space','Enter','Delete','Backspace','Esc','Tab','Home','End','Left','Right','Up','Down','PageUp','PageDown','CapsLock','Shift','Ctrl','Alt','Win') + @(1..12 | ForEach-Object { "F$_" })
         $hit = @($canon | Where-Object { $_ -ieq $k })
         if ($hit.Count -gt 0) { $k = [string]$hit[0] } else { $k = $k.Substring(0,1).ToUpper() + $k.Substring(1).ToLower() }
+    }
+    if ($script:Community -and $script:Community[$profile]) {
+        $map=$script:Community[$profile].map
+        $ids=@()
+        if ($map.ContainsKey($k)) { $ids+=$map[$k] }
+        if ($k -in 'Shift','Alt','Ctrl' -and $map.ContainsKey("Right $k")) { $ids+=$map["Right $k"] }
+        return ,$ids
+    }
+    if ($profile -eq 'aw510k') {
+        $map = Get-Aw510Keys
+        if ($k -in 'Ctrl','Shift','Alt') { return ,@($map["Left $k"],$map["Right $k"]) }
+        if ($map.ContainsKey($k)) { return ,@($map[$k]) }
+        return ,@()
     }
     $common = @{
         'Esc' = @(0); 'F1' = @(1); 'F2' = @(2); 'F3' = @(3); 'F4' = @(4); 'F5' = @(5); 'F6' = @(6); 'F7' = @(7); 'F8' = @(8); 'F9' = @(9); 'F10' = @(10); 'F11' = @(11); 'F12' = @(12)
@@ -3733,6 +5245,45 @@ function Build-ShortcutLayout($app, [int]$mask, [string]$profile = '') {
     return [ordered]@{ layer = $layer; mask = $mask; keys = $keys; legend = @($legend); missing = @($missing) }
 }
 
+# The music stream owns both keyboards. Cache each modifier layer in the
+# device's native key space and composite it before the existing frame write.
+function New-WaveShortcut($app) {
+    if(!$app -or $app.waveOverlay -isnot [bool] -or !$app.waveOverlay -or !$app.keepSingle){return}
+    return @{app=$app;layers=@{};current=$null}
+}
+function Get-WaveShortcutLayer($overlay,[int]$mask) {
+    if(!$overlay.layers.ContainsKey($mask)){
+        $layout=Build-ShortcutLayout $overlay.app $mask
+        $paint=@{}
+        foreach($pair in $layout.keys.GetEnumerator()){
+            $paint['1:'+$pair.Key]=ConvertTo-Rgb $pair.Value
+        }
+        $external=(Build-ShortcutLayout $overlay.app $mask 'aw510k').keys
+        $overlay.layers[$mask]=@{layout=$layout;paint=$paint;external=$external}
+    }
+    return $overlay.layers[$mask]
+}
+function Set-WaveShortcutFrame($frame,$overlay) {
+    $mask=Get-ModifierMask
+    $layer=Get-WaveShortcutLayer $overlay $mask
+    $overlay.current=$layer
+    if($null -ne $frame){
+        foreach($pair in $layer.paint.GetEnumerator()){$frame[$pair.Key]=$pair.Value}
+    }
+    $script:ModeInfo.app=$overlay.app.id
+    $script:ModeInfo.appName=$overlay.app.name
+    $script:ModeInfo.layer=$layer.layout.layer
+    $script:ModeInfo.waveOverlay=$true
+}
+function Set-WaveShortcut($overlay) {
+    if($overlay){Set-WaveShortcutFrame $null $overlay}
+    else{
+        foreach($field in 'app','appName','layer','waveOverlay'){$script:ModeInfo.Remove($field)}
+    }
+    $script:ModeState.waveKeys=$overlay
+    $script:NextTick=[datetime]::MinValue
+}
+
 function Step-Shortcuts {
     $app = Get-ShortcutApp ([string]$script:ShortcutApp)
     if ($null -eq $app) { return }
@@ -3769,36 +5320,48 @@ function Get-ShortcutsResponse {
             }
         }
     }
-    $active = ($script:Mode -eq 'shortcuts')
-    $mask = if ($active) { Get-ModifierMask } else { 0 }
+    $overlay = if($script:Mode -eq 'music'){$script:ModeState.waveKeys}
+    $active = ($script:Mode -eq 'shortcuts' -or [bool]$overlay)
+    $mask = if ($overlay) { [int]$overlay.current.layout.mask } elseif ($active) { Get-ModifierMask } else { 0 }
     $cur = $null
     $app = Get-ShortcutApp ([string]$script:ShortcutApp)
-    if ($null -ne $app) { $cur = Build-ShortcutLayout $app $mask }
+    if ($overlay) { $cur = $overlay.current.layout }
+    elseif ($null -ne $app) { $cur = Build-ShortcutLayout $app $mask }
     # 各修饰键组合下的图例，供页面预先展示
     $layers = [ordered]@{}
     if ($null -ne $app) {
-        foreach ($m in @(0, 1, 2, 4, 3, 5, 6, 7)) { $L = Build-ShortcutLayout $app $m; $layers[$(if ($m -eq 0) { 'single' } else { Get-ModifierName $m })] = [ordered]@{ legend = $L.legend; missing = $L.missing; keys = $L.keys } }
+        foreach ($m in @(0, 1, 2, 4, 3, 5, 6, 7)) {
+            $L = if($overlay){(Get-WaveShortcutLayer $overlay $m).layout}elseif($m -eq $mask){$cur}else{Build-ShortcutLayout $app $m}
+            $layers[$L.layer] = [ordered]@{ legend = $L.legend; missing = $L.missing; keys = $L.keys }
+        }
     }
     return [ordered]@{
         ok = ($null -ne $script:ShortcutDoc); error = $script:ShortcutError; file = 'shortcut_profiles.json'
         apps = $apps; groups = $(if ($script:ShortcutDoc) { @(Get-Prop $script:ShortcutDoc 'groups') } else { @() })
         modifierColors = $(if ($script:ShortcutDoc) { Get-Prop $script:ShortcutDoc 'modifier_colors' } else { $null })
         active = $active; currentApp = $script:ShortcutApp; mask = $mask; modifiers = (Get-ModifierName $mask); modifierReader = [bool]$script:ModKeyReaderOk
-        current = $cur; layers = $layers; mode = $script:Mode
+        current = $cur; layers = $layers; mode = $script:Mode; waveOverlay = [bool]$overlay
         device_profile = $script:DeviceProfileId
     }
 }
 function Invoke-Shortcuts($body) {
     $action = ([string](Get-Prop $body 'action')).ToLower()
-    if ($action -eq 'apply') {
+    if ($action -in 'apply','solo') {
         if ($null -eq $script:ShortcutDoc) { Read-ShortcutDoc }
         $id = [string](Get-Prop $body 'id')
         $app = Get-ShortcutApp $id
         if ($null -eq $app) { throw "没有这个软件快捷键：$id $(if ($script:ShortcutError) { "（$($script:ShortcutError)）" } else { '' })" }
-        $script:ShortcutApp = $id
-        Start-Mode 'shortcuts' $null
-        Step-Shortcuts
-        $script:ModeDirty = $false
+        if($action -eq 'solo' -and ($script:Mode -ne 'music' -or $script:ModeState.waveKeys.app.id -ne $id)){throw '当前联动已变化，请刷新后重试'}
+        $overlay=if($action -eq 'apply' -and $script:Mode -eq 'music' -and $script:ModeState.waveform){New-WaveShortcut $app}
+        if($overlay){
+            Set-WaveShortcut $overlay
+            $script:ShortcutApp = $id
+        }else{
+            $script:ShortcutApp = $id
+            Start-Mode 'shortcuts' $null
+            Step-Shortcuts
+            $script:ModeDirty = $false
+        }
         $script:ActivePreset = $null
         Add-EventLog "快捷键灯效：$([string](Get-Prop $app 'name'))"
     } elseif ($action -eq 'import') {
@@ -3815,8 +5378,12 @@ function Invoke-Shortcuts($body) {
     } elseif ($action -eq 'reload') {
         Read-ShortcutDoc
     } elseif ($action -eq 'stop') {
-        if ($script:Mode -eq 'shortcuts') { Start-Mode 'idle' $null }
+        if ($script:Mode -eq 'music' -and $script:ModeState.waveKeys){Set-WaveShortcut $null}
+        elseif ($script:Mode -eq 'shortcuts') { Start-Mode 'idle' $null }
     } else { throw "未知操作：$action" }
+    if($action -in 'import','reload' -and $script:Mode -eq 'music' -and $script:ModeState.waveKeys){
+        Set-WaveShortcut (New-WaveShortcut (Get-ShortcutApp $script:ShortcutApp))
+    }
     return Get-ShortcutsResponse
 }
 
@@ -3826,6 +5393,7 @@ function Send-Response($ctx, [int]$code, [string]$body, [string]$type = 'applica
     $ctx.Response.StatusCode = $code
     $ctx.Response.ContentType = $type
     $ctx.Response.Headers['Cache-Control'] = 'no-store'
+    $ctx.Response.Headers['X-Frame-Options'] = 'DENY'
     $ctx.Response.ContentLength64 = $bytes.Length
     $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
     $ctx.Response.OutputStream.Close()
@@ -3859,6 +5427,8 @@ function Reject-Body($ctx, [int]$status, [string]$message) {
 }
 
 function Start-Request($ctx) {
+    try { if (!(Test-YmccRequest $ctx)) { return } }
+    catch { try { $ctx.Response.Abort() } catch {}; return }
     $req = $ctx.Request
     if (-not $req.HasEntityBody) { Handle-Request $ctx ''; return }
     if ($req.ContentLength64 -gt $BodyLimit) { Reject-Body $ctx 413 '请求内容超过 2 MiB'; return }
@@ -3972,6 +5542,23 @@ function Get-GpuModelName {
     return $script:GpuModel
 }
 $script:PcInfo = $null
+function Get-M16KeyboardState {
+    # In Windows PowerShell 5.1 a bare return in a hashtable can serialize as {}.
+    if(!$script:IsM16R1){return $null}
+    $state=@{available=($script:DeviceReadOk -and $script:HwProfile.detected -and !$script:DeviceBindLocked -and !$script:DryRun);effect='unknown';color=$null}
+    if(!$state.available){return $state}
+    $effect=$script:NativePreview['darfon53936']
+    if($effect.effect -in 'wave','breath'){
+        $state.effect=$effect.effect;$state.color=$effect.color
+    }elseif(!$effect){
+        $colors=$script:AccessoryColors['darfon53936']
+        if($colors.Count -and $colors.Count -eq $script:Community['darfon53936'].ids.Count){
+            $unique=@($colors.Values | Select-Object -Unique)
+            if($unique.Count -eq 1){$state.effect='solid';$state.color=$unique[0]}
+        }
+    }
+    return $state
+}
 function Get-PcInfo {
     if ($null -ne $script:PcInfo) { return $script:PcInfo }
     $man = ''; $model = ''
@@ -4017,8 +5604,22 @@ function ConvertFrom-ProbeDeviceList([string]$text) {
     return $list.ToArray()
 }
 
-function Get-ProbeInfo([bool]$refresh) {
-    $txt = Get-ProbeStatusText $refresh
+# 探测只对当前表中编号和型号都唯一的控制器开放，避免重插时误写同型设备。
+function Test-ProbeTarget($device, $devices) {
+    if (!$device -or (Test-ExternalPeripheral $device)) { return $false }
+    if ([int]$device.Index -lt 0 -or [int]$device.Index -gt 15) { return $false }
+    if (@($devices | Where-Object { $_.Index -eq $device.Index }).Count -ne 1) { return $false }
+    return @($devices | Where-Object { $_.Vid -eq $device.Vid -and $_.Pid -eq $device.Pid }).Count -eq 1
+}
+
+function Get-ProbeInfo {
+    $rd=Get-InventoryStatus
+    if (!$script:ModeState.liveScan) { [void](Update-DeviceBinding -Scan $rd) }
+    $txt=if ($rd.Ok) { [string]$rd.Text } else { '' }
+    $controllers = @(ConvertFrom-ProbeDeviceList $txt)
+    foreach ($d in $controllers) {
+        $d['canProbe'] = Test-ProbeTarget $d $controllers
+    }
     $gm = Get-GpuModelName
     $pc = Get-PcInfo
     return [ordered]@{
@@ -4034,7 +5635,7 @@ function Get-ProbeInfo([bool]$refresh) {
         hasTouchpad = [bool]$script:HasTouchpad
         kbdDev = [int]$script:KbdDev
         chassisDev = [int]$script:ChassisDev
-        devices = @(ConvertFrom-ProbeDeviceList $txt)
+        devices = $controllers
         raw = ([string]$txt).Trim()
         mode = $script:Mode
         lit = @($script:ProbeLit.Keys)
@@ -4115,7 +5716,7 @@ function Get-ProbeLitPlan([string]$exceptKey) {
         $target = -1
         if ($devs.Count -gt 0 -and $null -ne $e.vid) {
             $m = @($devs | Where-Object { [int]$_.Vid -eq [int]$e.vid -and [int]$_.Pid -eq [int]$e.pid })
-            if ($m.Count -gt 0 -and -not (Test-ExternalPeripheral $m[0])) { $target = [int]$m[0].Index }
+            if ($m.Count -eq 1 -and (Test-ProbeTarget $m[0] $devs)) { $target = [int]$m[0].Index }
         } elseif ($devs.Count -eq 0 -and $script:DeviceBindLocked) {
             $target = [int]$e.index
         }
@@ -4182,22 +5783,30 @@ function Invoke-ProbeLight($ctx, [string]$bodyText) {
         if ($co -isnot [bool]) { Send-Json $ctx @{ ok = $false; error = 'clearOthers 必须是 true 或 false' } 400; return }
         $clear = [bool]$co
     }
-    Stop-ProbeConflicts
-    # 按当前设备表确认这个编号现在是哪台设备：外接 510K / 610M / 显示器不写，编号不存在也不写
-    [void](Get-ProbeStatusText $true)
-    [void](Update-DeviceBinding -Force)
-    $probeDevs = @(Get-HardwareDeviceList (Get-ProbeStatusText $false) | ForEach-Object { $_ })
+    # 拒绝无效探测时不停止已有联动。用同一份实时列表核对选中设备并绑定。
+    $probeText = Get-ProbeStatusText $true
+    $probeDevs = Get-HardwareDeviceList $probeText
     $probeKey = "idx:${dev}:${light}"
     $probeVid = $null; $probePid = $null
     if ($probeDevs.Count -gt 0) {
         $hit = @($probeDevs | Where-Object { [int]$_.Index -eq [int]$dev })
-        if ($hit.Count -eq 0) { Send-Json $ctx @{ ok = $false; error = "当前设备表里没有设备 #$dev，请刷新设备列表" } 400; return }
-        if (Test-ExternalPeripheral $hit[0]) { Send-Json $ctx @{ ok = $false; error = "设备 #$dev 是外接外设（$($hit[0].Name)），本软件不对外接外设写灯" } 400; return }
+        if ($hit.Count -ne 1) { Send-Json $ctx @{ ok = $false; error = "无法确认设备 #$dev，请刷新设备列表" } 400; return }
+        if (Test-ExternalPeripheral $hit[0]) { Send-Json $ctx @{ ok = $false; error = '内置灯位探测不支持外设，请在光效页查看该设备的可用功能' } 400; return }
+        if (!(Test-ProbeTarget $hit[0] $probeDevs)) { Send-Json $ctx @{ok=$false;error='设备型号或编号重复，未写灯'} 409; return }
         $probeVid = [int]$hit[0].Vid; $probePid = [int]$hit[0].Pid
         $probeKey = "${probeVid}:${probePid}:${light}"
     } elseif (-not $script:DeviceBindLocked) {
         Send-Json $ctx @{ ok = $false; error = '读不到设备列表，未写灯' } 503; return
     }
+    if ($names -contains 'expectedVid' -or $names -contains 'expectedPid') {
+        $wantVid = ConvertTo-ProbeInt (Get-Prop $body 'expectedVid') 1 65535
+        $wantPid = ConvertTo-ProbeInt (Get-Prop $body 'expectedPid') 1 65535
+        if (!$wantVid -or !$wantPid -or $wantVid -ne $probeVid -or $wantPid -ne $probePid) {
+            Send-Json $ctx @{ok=$false;error='设备编号已变化，未写灯。请重新识别设备'} 409; return
+        }
+    }
+    Stop-ProbeConflicts
+    [void](Update-DeviceBinding -Scan @{Ok=$script:ProbeStatusOk; Text=$probeText})
     $rgb = ConvertTo-Rgb $color
     $cliArgs = New-Object System.Collections.ArrayList
     if ($clear) {
@@ -4246,16 +5855,33 @@ function Invoke-ProbeOff($ctx) {
 }
 
 function Get-Status {
-    [void](Update-DeviceBinding)
+    # While streaming, the lamp loop owns device checks. GET must not start a second one.
+    if(!$script:ModeState.liveScan){[void](Update-DeviceBinding)}
     try { return (Get-StatusCore) } catch { Write-StudioLog ("status trace: " + $_.ScriptStackTrace + " @ " + $_.InvocationInfo.Line.Trim()); throw }
 }
 function Get-StatusCore {
-    if (-not $script:DeathRun -and $script:Mode -notin @('anim_scanner','anim_wave','skill_watcher','wow_beacon')) { Update-Gpu; Update-Sys }
+    Update-MediaMetrics
+    $thermal=Get-HomeThermal
+    $freshGpu=((Get-Date)-$script:Gpu.sampledAt).TotalSeconds -lt 8 -and !$script:Gpu.error
+    $freshSys=((Get-Date)-$script:Sys.sampledAt).TotalSeconds -lt 8
+    if($script:Platform.limited){
+        return [ordered]@{
+            ok=$true;app='YMCC';version=$script:YmccVersion;instance=$script:InstanceId;mode='idle';pid=$PID
+            platform=$script:Platform;pcModel=$script:Platform.label;thermal=$thermal
+            power=$(if($freshSys){$script:Sys.power})
+            gpu=@{temp=$(if($freshGpu){$script:Gpu.temp});power=$(if($freshGpu){$script:Gpu.power})}
+            cpu=$(if($freshSys){$script:Sys.cpu});ram=$(if($freshSys){$script:Sys.ram})
+        }
+    }
     Update-Foreground
     return [ordered]@{
         ok = $true
-        version = '1.1'
+        version = $script:YmccVersion
         app = 'YMCC'
+        instance = $script:InstanceId
+        linkedColors = $(if($script:ModeState.links.aw510k -or $script:ModeState.links.aw610m -or $script:ModeState.links.aw620m -or $script:ModeState.links.aw520h){$script:AccessoryColors})
+        heartAvailable = (Test-HeartAvailable)
+        nativePreview = $script:NativePreview
         shortcutsKeyboardOnly = $true
         gameRhythms = $GameRhythms
         uptimeSeconds = [int]((Get-Date) - $script:StartedAt).TotalSeconds
@@ -4269,9 +5895,11 @@ function Get-StatusCore {
         gpuFullName = (Get-GpuModelName).full
         pcManufacturer = (Get-PcInfo).manufacturer
         pcModel = (Get-PcInfo).model
-        gpu = [ordered]@{ name = $script:Gpu.name; temp = $script:Gpu.temp; util = $script:Gpu.util; power = $script:Gpu.power; at = $script:Gpu.at; error = $script:Gpu.error }
-        cpu = $script:Sys.cpu
-        ram = $script:Sys.ram
+        m16Keyboard = (Get-M16KeyboardState)
+        thermal = $thermal
+        gpu = [ordered]@{name=$script:Gpu.name;temp=$(if($freshGpu){$script:Gpu.temp});util=$(if($freshGpu){$script:Gpu.util});power=$(if($freshGpu){$script:Gpu.power});at=$script:Gpu.at;error=$script:Gpu.error}
+        cpu = $(if($freshSys){$script:Sys.cpu})
+        ram = $(if($freshSys){$script:Sys.ram})
         foreground = $script:Fg.process
         foregroundTitle = $script:Fg.title
         ambilight = $script:Ambi
@@ -4301,6 +5929,10 @@ function Get-StatusCore {
         key_count = @($KbdLights).Count
         hardware = (Get-HardwareInfo)
         rainbow = (Get-RainbowState)
+        musicRainbow = ($script:DeviceProfileId -eq 'a51')
+        musicWaveform = ($script:DeviceProfileId -eq 'a51')
+        musicMic = ($script:DeviceProfileId -eq 'a51' -and !$script:DryRun)
+        musicMix = ($script:DeviceProfileId -eq 'a51' -and !$script:DryRun)
         requests = $script:Requests
         pid = $PID
     }
@@ -4402,7 +6034,9 @@ function Invoke-Paint($body) {
         Apply-ZoneMap $map $f
         if ($script:DeathRun) { Stop-DeathCurtain }
         if ($script:Mode -ne 'idle') { Start-Mode 'idle' $null }
-        $r = Send-Frame $f -Force:([bool](Get-Prop $body 'force'))
+        $padOnly = $script:DeviceProfileId -eq 'aa18250' -and !$base -and !$preset -and
+            (@(Get-PropNames $map) -join ',') -eq 'touchpad'
+        $r = Send-Frame $f -Force:([bool](Get-Prop $body 'force')) -PadOnly:$padOnly
         if ($r.ExitCode -eq 0) {
             if ($preset) { $script:ActivePreset = $preset }
             elseif (-not $save) { $script:ActivePreset = $null }
@@ -4458,7 +6092,8 @@ $VoiceRules = @(
     @{ id = 'color_blue'; kind = 'color'; hex = '#0066FF'; label = '蓝色'; phrases = @('蓝色', '深蓝', 'blue') }
     @{ id = 'color_white'; kind = 'color'; hex = '#FFFFFF'; label = '纯白'; phrases = @('纯白', '白色', '照明', 'white') }
     @{ id = 'color_warm_white'; kind = 'color'; hex = '#FFE4B5'; label = '暖白'; phrases = @('暖白', '暖光', '暖白色', 'warmwhite') }
-    @{ id = 'color_red'; kind = 'color'; hex = '#FF1A1A'; label = '红色'; phrases = @('红色', '战斗红', 'red') }
+    @{ id = 'color_red'; kind = 'color'; hex = '#FF0000'; label = '红色'; phrases = @('红色', '纯红', '大红', 'red') }
+    @{ id = 'color_battle_red'; kind = 'color'; hex = '#FF1A1A'; label = '战斗红'; phrases = @('战斗红') }
     @{ id = 'color_green'; kind = 'color'; hex = '#00FF66'; label = '绿色'; phrases = @('绿色', '翡翠绿', 'green') }
     @{ id = 'color_purple'; kind = 'color'; hex = '#9933FF'; label = '紫色'; phrases = @('紫色', '暗紫', 'purple') }
     @{ id = 'color_pink'; kind = 'color'; hex = '#FF2E93'; label = '粉色'; phrases = @('粉色', '赛博粉', 'pink') }
@@ -4710,7 +6345,7 @@ $script:RainbowSpeedBytes = [ordered]@{
     slow   = @{ Byte3 = 0x09; Byte16 = 0x06; Label = '慢'; Cycle = 5000 }
 }
 $script:RainbowDefaultSpeed = 'medium'
-$script:RainbowModeNames = @{ shortcuts = '快捷键'; hardware_bar = '硬件灯条'; ambilight = '屏幕氛围灯'; anim_scanner = '后部流光扫描'; anim_wave = '极光波浪'; timer = '自定义倒计时'; app_auto = '程序自动切灯'; lol_live = '英雄联盟对局'; skill_watcher = '技能冷却联动'; wow_beacon = '技能冷却联动'; custom_keys = '单键自定义' }
+$script:RainbowModeNames = @{ anim_heart = '怦然心动'; shortcuts = '快捷键'; hardware_bar = '硬件灯条'; ambilight = '屏幕氛围灯'; anim_scanner = '后部流光扫描'; anim_wave = '极光波浪'; timer = '自定义倒计时'; app_auto = '程序自动切灯'; lol_live = '英雄联盟对局'; skill_watcher = '技能冷却联动'; wow_beacon = '技能冷却联动'; custom_keys = '单键自定义' }
 
 function ConvertTo-RainbowHex([byte[]]$b) { return (($b | ForEach-Object { $_.ToString('x2') }) -join ' ') }
 
@@ -4839,7 +6474,7 @@ function Get-RainbowChassisReports([string[]]$RainbowZones, [string]$Speed, $Sta
         $upload.Add($b)
     }
     $play = New-RainbowElcReport; $play[2] = 0x21; $play[3] = 0x00; $play[4] = 0x03; $play[5] = 0xFF; $play[6] = 0xFF
-    return @{ Upload = $upload; Play = $play; Anim = $animUsed; FrameMs = $frameMs }
+    return @{ Upload = $upload; Play = $play; Anim = $animUsed; FrameMs = $frameMs; Groups = $groupsUsed }
 }
 
 # 发送前自检：长度、保存命令、电源键动画命令、电源键 27、不该写入的灯
@@ -4880,6 +6515,22 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 public static class YmccRainbowHid {
+  // Enumerate present USB nodes without opening a device, relying on WMI, or retaining stale registry entries.
+  [DllImport("cfgmgr32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+  static extern uint CM_Get_Device_ID_List_SizeW(out uint count, string filter, uint flags);
+  [DllImport("cfgmgr32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+  static extern uint CM_Get_Device_ID_ListW(string filter,[Out] char[] data,uint count,uint flags);
+  public static string[] PresentUsb(){
+    const uint flags=0x100 | 0x1; // PRESENT | ENUMERATOR
+    for(int retry=0;retry<2;retry++){
+      uint n;
+      if(CM_Get_Device_ID_List_SizeW(out n,"USB",flags)!=0||n<1||n>1048576)break;
+      char[] data=new char[n];
+      if(CM_Get_Device_ID_ListW("USB",data,n,flags)==0)
+        return new string(data).Split(new char[]{'\0'},StringSplitOptions.RemoveEmptyEntries);
+    }
+    throw new InvalidOperationException("Cannot enumerate present USB devices");
+  }
   [StructLayout(LayoutKind.Sequential)] public struct SP_DEVICE_INTERFACE_DATA { public int cbSize; public Guid InterfaceClassGuid; public int Flags; public IntPtr Reserved; }
   [StructLayout(LayoutKind.Sequential)] public struct HIDD_ATTRIBUTES { public int Size; public ushort VendorID; public ushort ProductID; public ushort VersionNumber; }
   [StructLayout(LayoutKind.Sequential)] public struct HIDP_CAPS { public ushort Usage; public ushort UsagePage; public ushort InputReportByteLength; public ushort OutputReportByteLength; public ushort FeatureReportByteLength;
@@ -4903,7 +6554,14 @@ public static class YmccRainbowHid {
 
   public class Dev { public string Path; public ushort Vid, Pid, Usage, FeatureLen, OutputLen; }
 
-  public static List<Dev> Enumerate() {
+  public static System.Threading.Tasks.Task<List<Dev>> FindA51Async() {
+    return System.Threading.Tasks.Task.Run(() => Enumerate("vid_0d62&pid_2bbc"));
+  }
+  public static System.Threading.Tasks.Task<List<Dev>> FindAw510Async() {
+    return System.Threading.Tasks.Task.Run(() => Enumerate("vid_04f2&pid_1830"));
+  }
+  public static List<Dev> Enumerate() { return Enumerate(null); }
+  static List<Dev> Enumerate(string filter) {
     var list = new List<Dev>();
     Guid g; HidD_GetHidGuid(out g);
     IntPtr set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);
@@ -4913,6 +6571,10 @@ public static class YmccRainbowHid {
       IntPtr det = Marshal.AllocHGlobal(req); Marshal.WriteInt32(det, IntPtr.Size == 8 ? 8 : 6);
       if (SetupDiGetDeviceInterfaceDetail(set, ref ifd, det, req, out req, IntPtr.Zero)) {
         string path = Marshal.PtrToStringUni(new IntPtr(det.ToInt64() + 4));
+        if(filter!=null && path.IndexOf(filter,StringComparison.OrdinalIgnoreCase)<0) {
+          Marshal.FreeHGlobal(det);
+          continue;
+        }
         IntPtr h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
         if (h.ToInt64() != -1) {
           var at = new HIDD_ATTRIBUTES(); at.Size = Marshal.SizeOf(at);
@@ -4930,6 +6592,21 @@ public static class YmccRainbowHid {
     return list;
   }
 
+  public static bool SendKeyFrame(string path, byte[][] reports) {
+    if (reports.Length < 5 || path.IndexOf("vid_0d62&pid_2bbc",StringComparison.OrdinalIgnoreCase)<0) return false;
+    for(int i=0;i<reports.Length;i++){
+      var b=reports[i];
+      int op=i==0?0x94:i==1?0x93:i==reports.Length-1?0x8B:0x8C;
+      if(b.Length!=64 || b[0]!=0xCC || b[1]!=op) return false;
+      if(op==0x8C && b[2]!=(i==reports.Length-2?0x13:2)) return false;
+    }
+    IntPtr h=CreateFile(path,0xC0000000,3,IntPtr.Zero,3,0,IntPtr.Zero);
+    if(h.ToInt64()==-1)return false;
+    try{
+      foreach(var b in reports)if(!HidD_SetFeature(h,b,b.Length))return false;
+      return true;
+    }finally{CloseHandle(h);}
+  }
   public static bool SendFeature(string path, byte[] b) {
     IntPtr h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
     if (h.ToInt64() == -1) return false;
@@ -4964,6 +6641,7 @@ function Get-RainbowHidList {
 # 返回 @{ Supported; Index; Path; Reason }。不使用缓存或写死的编号。
 function Resolve-RainbowKeyboard {
     $res = @{ Supported = $false; Index = -1; Path = ''; Reason = '' }
+    if ($script:DeviceProfileId -eq 'aa18250') { $res.Reason = '18 寸暂未验证原厂彩虹，没有发送'; return $res }
     $rd = Read-HardwareStatus
     if (-not $rd.Ok) { $res.Reason = $(if ($rd.Error) { [string]$rd.Error } else { '读取设备列表失败' }) + '，没有发送'; return $res }
     $devs = @(Get-HardwareDeviceList ([string]$rd.Text) | ForEach-Object { $_ })
@@ -5005,6 +6683,7 @@ function Resolve-RainbowChassis {
 # 界面是否显示各个分区：按启动时读到的设备表判断（只读）。真正发送前仍会重新确认。
 $script:RainbowLastStatusText = if ($script:StartupRead -and $script:StartupRead.Ok) { [string]$script:StartupRead.Text } else { '' }
 function Test-RainbowKeyboardListed {
+    if ($script:DeviceProfileId -eq 'aa18250') { return $false }
     $t = [string]$script:RainbowLastStatusText
     if (-not $t) { return $false }
     $kb = @(Get-HardwareDeviceList $t | ForEach-Object { $_ } | Where-Object { [int]$_.Vid -eq 3426 -and [int]$_.Pid -eq 11196 })
@@ -5055,7 +6734,7 @@ function Stop-RainbowConflicts([switch]$ChassisOnly) {
     $stopped = New-Object System.Collections.ArrayList
     if ($script:DeathRun) { Stop-DeathCurtain; [void]$stopped.Add('阵亡动画') }
     $m = [string]$script:Mode
-    $stopMode = $m -ne 'idle' -and -not ($ChassisOnly -and $m -eq 'shortcuts')
+    $stopMode = $m -ne 'idle' -and -not ($ChassisOnly -and ($m -eq 'shortcuts' -or ($m -in 'music','ambilight' -and !$script:ModeState.links.body -and ($m -ne 'ambilight' -or $script:ModeState.cinema))))
     if ($stopMode) {
         $n = [string]$script:RainbowModeNames[$m]; if (-not $n) { $n = $m }
         [void]$stopped.Add($n)
@@ -5079,6 +6758,8 @@ function Get-RainbowState {
         speedChoice = $script:RainbowSpeedChoice
         defaultSpeed = $script:RainbowDefaultSpeed
         sentAt = $script:RainbowSentAt
+        keyboardAt = $script:KeyboardWaveAt
+        chassisPreview = $script:ChassisPreview
         zones = $z
         available = $av
     }
@@ -5213,6 +6894,14 @@ function Invoke-RainbowPlan($plan) {
         if ($needC -and $out.ChassisSent -gt 0 -and -not $playDone) { $out.Error += '。机身可能停在上传中的状态，可在 AWCC 里重新应用主题恢复' }
         $out.Sent = ($out.KeyboardSent + $out.ChassisSent) -gt 0
         return $out
+    }
+    $at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if ($needK -and $plan.Keyboard -eq 'start') {
+        $script:KeyboardWaveAt=$at
+        if($script:NativePreview){$script:NativePreview.Remove('builtin')}
+    }
+    if($needC){
+        $script:ChassisPreview=if($cr.FrameMs -gt 0){@{at=$at; ms=$cr.FrameMs; groups=$cr.Groups}}else{$null}
     }
     $out.Ok = $true
     $out.Sent = ($needK -or $needC)
@@ -5514,6 +7203,27 @@ function Stop-RainbowZonesForOff($unused) {
     Write-StudioLog ("[彩虹波动] 全部熄灭前结束分区彩虹 结果=" + $res.Ok)
 }
 
+# 只读本机已安装的四款外设产品图，不从请求拼接文件路径。
+function Send-ProductImage($ctx,[string]$path) {
+    $files = @{
+        '/products/aw510k.png'='FX.Keyboard\Martell_0x1830\Assets\top.png'
+        '/products/aw610m.png'='FX.Mouse\GregorDongle_0x4ec0\Assets\top.png'
+        '/products/aw620m.png'='FX.Mouse\AW620M_0x302D\Assets\mouse_top.png'
+        '/products/aw520h.png'='FX.Headset\AW520H_0xA519\Assets\top.png'
+    }
+    $base = Join-Path $env:ProgramFiles 'Alienware\AWCCPlugins\FXSubSystem\FXDevicePlugins\Dell.Gaming.Peripherals'
+    if (!$files.ContainsKey($path)) { Send-Response $ctx 404 '' 'text/plain'; return }
+    $file = Join-Path $base $files[$path]
+    try { $bytes = [IO.File]::ReadAllBytes($file) }
+    catch { Send-Response $ctx 404 '' 'text/plain'; return }
+    $resp=$ctx.Response
+    $resp.ContentType='image/png'
+    $resp.Headers['Cache-Control']='private, max-age=3600'
+    $resp.Headers['Cross-Origin-Resource-Policy']='same-origin'
+    $resp.ContentLength64=$bytes.Length
+    try { $resp.OutputStream.Write($bytes,0,$bytes.Length) } finally { $resp.OutputStream.Close() }
+}
+
 function Handle-Request($ctx, [string]$bodyText) {
     $req = $ctx.Request
     $path = $req.Url.AbsolutePath.TrimEnd('/')
@@ -5523,9 +7233,78 @@ function Handle-Request($ctx, [string]$bodyText) {
     Reset-WriteReport
     $script:Requests++
     try {
+        if($path -eq '/api/mobile/open' -or ($path -eq '/api/fans/open' -and (!$script:Platform.limited -or $script:Platform.code -eq 'DA15260'))){
+            # Local desktop UI only, including monitor-only models. No pairing/permission side effects.
+            if($method -ne 'POST' -or $req.Headers['X-YMCC-Instance'] -cne $script:InstanceId -or
+               !$req.IsLocal -or ![Net.IPAddress]::IsLoopback($req.RemoteEndPoint.Address) -or
+               $req.Headers['Origin'] -ne ('http://'+$req.Headers['Host']) -or (Test-VoiceLocalRequest $req)){
+                Send-Json $ctx @{ok=$false;error='请从本机 YMCC 首页打开'} 403;return
+            }
+            if($req.ContentType -notmatch '^application/json(?:;|$)' -or $bodyText.Trim() -cne '{}'){
+                Send-Json $ctx @{ok=$false;error='不接受启动参数'} 400;return
+            }
+            if(!$trayHost){
+                Send-Json $ctx @{ok=$false;error='请从桌面快捷方式启动 YMCC'} 503;return
+            }
+            try{$action=if($path -eq '/api/fans/open'){$trayHost.OpenFans()}else{$trayHost.OpenMobile()}}
+            catch{Send-Json $ctx @{ok=$false;error='无法打开控制窗口，请检查安装文件'} 500;return}
+            Send-Json $ctx @{ok=$true;action=$action};return
+        }
+        if($script:Platform.limited -and !(
+            ($method -eq 'GET' -and $path -in '/','/api/status') -or
+            ($method -eq 'POST' -and $path -eq '/api/shutdown'))){
+            Send-Response $ctx 403 '当前机型仅支持监测' 'text/plain; charset=utf-8';return
+        }
         if ($method -eq 'GET' -and $path -eq '/') {
             if (-not (Test-Path $UiFile)) { Send-Response $ctx 404 'studio_ui.html 不存在' 'text/plain; charset=utf-8'; return }
-            Send-Response $ctx 200 ([IO.File]::ReadAllText($UiFile, [Text.Encoding]::UTF8)) 'text/html; charset=utf-8'; return
+            $page = [IO.File]::ReadAllText($UiFile, [Text.Encoding]::UTF8).Replace('__YMCC_INSTANCE__',$script:InstanceId)
+            if($script:Platform.limited){$page=$page.Replace('const desktopMonitor=false','const desktopMonitor=true')}
+            Send-Response $ctx 200 $page 'text/html; charset=utf-8'; return
+        }
+        if ($method -eq 'GET' -and $path.StartsWith('/products/')) {
+            Send-ProductImage $ctx $path; return
+        }
+        # 首页只读当前灯帧，避免反复采集 GPU、进程和全部快捷键库。
+        if ($method -eq 'GET' -and $path -eq '/api/light-frame') {
+            $linked=[string]$req.QueryString['linked']
+            if($linked -in 'aw510k','aw610m','aw620m','aw520h'){
+                $view=@{active=$false}
+                if($script:ModeState.links -and $script:ModeState.links[$linked]){
+                    $view.active=$true
+                    $view.colors=$script:AccessoryColors[$linked]
+                    $view.sent=$script:ModeState.workers[$linked].sent
+                }
+                Send-Json $ctx $view;return
+            }
+            $v=@{ mode=$script:Mode; tick=$script:ModeTicks; info=$script:ModeInfo }
+            if($script:Mode -eq 'shortcuts' -and $req.QueryString['app'] -eq $v.info.app -and $req.QueryString['layer'] -eq [string]$v.info.layer){Send-Json $ctx $v;return}
+            if($script:Mode -eq 'music' -and !$script:ModeState.spectrum -and !$script:ModeState.links.body){$v.color=Get-FrameZoneHex $script:Frame 'keyboard_all'}
+            elseif($script:Mode -in 'music','shortcuts','anim_heart','anim_scanner','anim_wave','ambilight','skill_watcher','wow_beacon','lol_live'){
+                $v.keys=Get-KeyboardKeyMap
+                foreach($zone in 'rear_bar','head','touchpad','fans','power'){$v[$zone]=Get-FrameZoneHex $script:Frame $zone}
+            }
+            Send-Json $ctx $v; return
+        }
+        if ($path -eq '/api/native-effect') {
+            $deny=Test-VoiceLocalRequest $req
+            if($deny -or $method -ne 'POST'){Send-Json $ctx @{ok=$false;error='仅支持本机 POST'} 403;return}
+            $body=Read-ProbeBody $ctx $bodyText
+            if($null -ne $body){Send-Json $ctx (Set-NativeEffect $body)}
+            return
+        }
+        if ($path -eq '/api/accessories') {
+            $deny = Test-VoiceLocalRequest $req
+            if ($deny) { Send-Json $ctx @{ ok=$false; error=$deny } 403; return }
+            if ($method -eq 'GET') { Send-Json $ctx (Get-AccessoryInfo); return }
+            if ($method -eq 'POST') {
+                $body = Read-ProbeBody $ctx $bodyText
+                if ($null -ne $body) {
+                    if ($body.model -cin 'aw620m','aw520h') { Start-Aw620Request $ctx $body }
+                    else { Send-Json $ctx (Set-AccessoryColor $body) }
+                }
+                return
+            }
+            Send-Json $ctx @{ok=$false; error='只支持 GET 和 POST'} 405; return
         }
         if ($path -eq '/api/voice') {
             $deny = Test-VoiceLocalRequest $req
@@ -5539,9 +7318,7 @@ function Handle-Request($ctx, [string]$bodyText) {
             if ($deny) { Send-Json $ctx @{ ok = $false; error = $deny } 403; return }
             if ($path -eq '/api/probe/info') {
                 if ($method -ne 'GET') { Send-Json $ctx @{ ok = $false; error = '适配接口 info 只支持 GET' } 405; return }
-                $rf = [string]$req.QueryString['refresh']
-                [void](Update-DeviceBinding -Force)
-                Send-Json $ctx (Get-ProbeInfo ($rf -eq '1' -or $rf -eq 'true')); return
+                Send-Json $ctx (Get-ProbeInfo); return
             }
             if ($path -eq '/api/probe/light' -or $path -eq '/api/probe/off') {
                 if ($method -ne 'POST') { Send-Json $ctx @{ ok = $false; error = '适配接口只支持 POST' } 405; return }
@@ -5561,12 +7338,61 @@ function Handle-Request($ctx, [string]$bodyText) {
             Save-ConfigChecked $body $ctx; return
         }
         if ($method -eq 'POST' -and $path -eq '/api/paint') { Send-LightResponse $ctx (Invoke-Paint (ConvertFrom-Body $bodyText)) $failsBefore; return }
+        if ($method -eq 'POST' -and $path -eq '/api/mic') {
+            $key=Get-MicSession $req
+            if(!$key){Send-Json $ctx @{ok=$false;error='请从本机联动页面操作'} 403;return}
+            $action=[string](Get-Prop (ConvertFrom-Body $bodyText) 'action')
+            $st=$script:ModeState
+            $active=$script:Mode -eq 'music' -and !!$st.micSession
+            if($active -and ($action -eq 'playback' -or ($action -eq 'close' -and $key -ceq $st.micSession))){
+                Stop-MusicMic
+            }elseif($active -and $key -ceq $st.micSession -and $action -eq 'renew'){
+                $active=$script:PlaybackMeter.RenewInput()
+            }else{$active=$false}
+            Send-Json $ctx @{ok=$true;owner=($active -and $action -eq 'renew')};return
+        }
         if ($method -eq 'POST' -and $path -eq '/api/mode') {
             $body = ConvertFrom-Body $bodyText
             $mode = [string](Get-Prop $body 'mode')
             if ($ValidModes -notcontains $mode) { Send-Json $ctx @{ ok = $false; error = "未知模式：$mode"; modes = $ValidModes } 400; return }
-            Start-Mode $mode $body
+            $restoreHeart = ($mode -eq 'idle' -and (Get-Prop $body 'restoreHeart') -eq $true)
+            if($mode -eq 'anim_heart' -or $restoreHeart){
+                if((Test-VoiceLocalRequest $req) -or !$req.IsLocal -or $req.ContentType -notlike 'application/json*' -or $req.Headers['X-YMCC-Instance'] -cne $script:InstanceId){
+                    Send-Json $ctx @{ok=$false;error='请刷新本机 YMCC 页面'} 403;return
+                }
+                if($restoreHeart){
+                    if($script:Mode -ne 'anim_heart'){Send-Json $ctx @{ok=$false;error='灯效已切换，请刷新'} 409;return}
+                    $priorHeart=$script:ModeState
+                    if($priorHeart.resume){$mode='music';$body=$priorHeart.resume}
+                }
+            }
+            if($mode -in 'music','ambilight'){
+                $deny=Test-VoiceLocalRequest $req
+                if($deny -or $req.ContentType -notlike 'application/json*'){Send-Json $ctx @{ok=$false;error='只接受本机页面启动'} 403;return}
+            }
+            $micKey=''
+            $source=[string](Get-Prop $body 'source')
+            if($source -in 'builtinMic','keepMic'){
+                $micKey=Get-MicSession $req
+                if(!$micKey -or $mode -ne 'music'){Send-Json $ctx @{ok=$false;error='请在本机影音联动页手动开启麦克风'} 403;return}
+                if($source -eq 'keepMic' -and ($script:Mode -ne 'music' -or $script:ModeState.micSession -cne $micKey -or !$script:PlaybackMeter.RenewInput())){
+                    Send-Json $ctx @{ok=$false;error='麦克风联动已结束，请手动重新开启'} 409;return
+                }
+            }
+            Start-Mode $mode $body -MicSession $micKey
+            if($restoreHeart -and $mode -eq 'idle'){
+                $result=Send-Frame $priorHeart.original -HeartOnly
+                if($result.ExitCode -ne 0){throw '灯效已停，原配色恢复失败'}
+                $script:ActivePreset=$priorHeart.preset
+            }
+            if($restoreHeart -and $mode -eq 'music' -and !$priorHeart.resume.links.body){
+                $padRestore=Copy-Frame $script:Frame
+                foreach($id in 31..40){$padRestore["0:$id"]=$priorHeart.original["0:$id"]}
+                $result=Send-Frame $padRestore -PadOnly
+                if($result.ExitCode -ne 0){throw '键盘联动已恢复，触摸板恢复失败'}
+            }
             if ($mode -ne 'idle') { Step-Mode; Test-TargetsAvailable }
+            if ($mode -in 'music','ambilight','anim_heart' -and $script:Mode -ne $mode){Send-Json $ctx @{ok=$false;error=$script:ModeInfo.error};return}
             if ($mode -eq 'idle') { Add-EventLog '停止后台模式' }
             Send-LightResponse $ctx @{ ok = $true; mode = $script:Mode; modeInfo = $script:ModeInfo; cli = $script:Cli } $failsBefore; return
         }
@@ -5638,22 +7464,74 @@ function Handle-Request($ctx, [string]$bodyText) {
 }
 
 # ---------------- 启动 ----------------
+if ($script:FirstLaunch -and !$DetectOnly) {
+    $sourceHint = Join-Path $here 'presets-from.local.txt'
+    if (Test-Path -LiteralPath $sourceHint -PathType Leaf) {
+        try {
+            $sourcePath = [IO.File]::ReadAllText($sourceHint).Trim()
+            $count = Import-YmccPresets $script:Config $sourcePath
+            Write-StudioLog "已从旧版导入 $count 个兼容的自定义配色，仅保存在测试版"
+        } catch {
+            $script:Config = ConvertFrom-Json -InputObject $defaultCfg
+            Write-StudioLog '[配置] 未能读取旧版配色，使用内置预设。'
+        }
+    }
+    if ((Test-Config $script:Config).Count) { $script:Config = ConvertFrom-Json -InputObject $defaultCfg }
+    $tmp = "$ConfigFile.$PID.tmp"
+    Write-JsonFile $tmp $script:Config
+    [IO.File]::Move($tmp,$ConfigFile)
+}
 $cfgErrors = Test-Config $script:Config
 if ($cfgErrors.Count -gt 0) { Write-StudioLog ("配置文件有问题：" + ($cfgErrors -join '；')) }
 Read-ShortcutDoc
 if ($script:ShortcutError) { Write-StudioLog "快捷键文件：$($script:ShortcutError)" } else { Write-StudioLog ("快捷键文件：已载入 " + @(Get-Prop $script:ShortcutDoc 'apps').Count + " 个软件") }
-if (Test-Path $StopFlag) { Remove-Item $StopFlag -Force }
 if ($DetectOnly) {
     Get-HardwareInfo | ConvertTo-Json -Depth 6
     exit 0
 }
-$listener = New-Object System.Net.HttpListener
-$listener.Prefixes.Add("http://127.0.0.1:$Port/")
-try { $listener.Start() } catch { Write-StudioLog "无法监听 127.0.0.1:$Port ：$_"; exit 3 }
+if (Test-Path $StopFlag) { Remove-Item $StopFlag -Force }
+$script:ThermalProbe=$null
+$script:SensorView=$null
+$script:SensorMap=$null
+$script:CoolingMap=$null
+$script:CoolingView=$null
+$sensorFile=Join-Path $here 'YMCC-Sensors.ps1'
+$script:HomeFanSlots=0
+$hasSensorLibrary=Test-Path -LiteralPath $sensorFile -PathType Leaf
+if ($hasSensorLibrary) {
+    . $sensorFile -Library
+}
+if (!$ProfileOverride -and $script:Platform.probe -and $hasSensorLibrary) {
+    if(!$script:Platform.limited){$script:HomeFanSlots=Get-YmccFanSlots (Get-PcInfo).model}
+    $script:ThermalProbe=$sensorFile
+    if($Tray -and !$NoBrowser){
+        try{
+            $script:SensorMap=[IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew("Local\YMCC-Sensors-$($script:InstanceId)",96)
+            $script:SensorView=$script:SensorMap.CreateViewAccessor(0,96)
+        }catch{Write-StudioLog '温度扩展读取不可用，保留基础监测。'}
+    }
+}
+if ($Tray -and !$NoBrowser) {
+    $monitorOnly=$script:Platform.limited -and $script:Platform.code -ne 'DA15260'
+    $coolingBytes=if($script:Platform.code -eq 'DA15260'){96}else{64}
+    if(!$monitorOnly -and $hasSensorLibrary -and !$ProfileOverride -and $script:Platform.probe){
+        try{
+            $script:CoolingMap=[IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew("Local\YMCC-Cooling-Status-$($script:InstanceId)",$coolingBytes)
+            $script:CoolingView=$script:CoolingMap.CreateViewAccessor(0,$coolingBytes,[IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        }catch{Write-StudioLog '风扇同步读数不可用，保留本机监测'}
+    }
+    Add-Type -Path (Join-Path $here 'YMCC-Tray.cs') -ReferencedAssemblies System.Windows.Forms,System.Drawing
+    $trayHost = [YmccTray]::new((Join-Path $here 'YMCC.ico'),$(if($script:SensorView){$script:InstanceId}else{''}),[bool]$monitorOnly,$script:InstanceId)
+}
 Set-Content -Path $PidFile -Value $PID -Encoding ASCII
+[IO.File]::WriteAllText($script:InstanceFile,$script:InstanceId,[Text.Encoding]::ASCII)
 Write-StudioLog ("机型识别：{0}（{1}），键盘设备 #{2}，机身灯 {3}，触控板 {4}" -f $script:DeviceProfileId, $script:HwProfile.label, $script:KbdDev, $script:HasChassis, $script:HasTouchpad)
 Write-StudioLog "控制台已启动 http://127.0.0.1:$Port/  PID=$PID"
-if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$Port/" }
+$homeUrl = "http://127.0.0.1:$Port/"
+if (-not $NoBrowser -and !($Tray -and $TrayOnly)) {
+    try { Start-Process ($homeUrl + $(if ($Adapter) { '#adapter' } else { '' })) }
+    catch { Write-StudioLog "未能打开浏览器，控制台地址 $homeUrl" }
+}
 
 # MaxMinutes <= 0（默认）表示不限时，不再有 12 小时自动退出；测试仍可传 -MaxMinutes 2/3/4
 $deadline = $null
@@ -5661,13 +7539,25 @@ if ($MaxMinutes -gt 0) { $deadline = (Get-Date).AddMinutes($MaxMinutes) }
 $pending = $listener.BeginGetContext($null, $null)
 try {
     while (-not $script:ShutdownRequested) {
-        $waitMs = if ($PendingBodies.Count -or $script:DeathRun -or $script:Mode -in @('anim_scanner','anim_wave','skill_watcher','wow_beacon')) { 2 } else { 30 }
+        if ($null -ne $trayHost) {
+            if ($lastTrayMode -ne $script:Mode) {
+                $lastTrayMode=$script:Mode
+                $trayHost.SetSummary($(switch($lastTrayMode){'music'{'音乐联动'} 'ambilight'{'屏幕映射'} 'shortcuts'{'快捷键'} 'idle'{'就绪'} default{'灯效运行中'}}))
+            }
+            $action = $trayHost.Take()
+            if ($action -eq 2) { $script:ShutdownRequested = $true; break }
+            if ($action -eq 1) { try { Start-Process $homeUrl } catch { Write-StudioLog '无法打开浏览器' } }
+        }
+        $waitMs = if ($PendingBodies.Count -or $script:DeathRun -or $script:Mode -in @('anim_scanner','anim_wave','skill_watcher','wow_beacon')) { 2 } elseif($script:Mode -in 'music','ambilight','anim_heart'){
+            [int][math]::Max(1.0,[math]::Min(30.0,($script:NextTick-(Get-Date)).TotalMilliseconds))
+        } else { 30 }
         if ($pending.AsyncWaitHandle.WaitOne($waitMs)) {
             $ctx = $listener.EndGetContext($pending)
             Start-Request $ctx
             if (-not $script:ShutdownRequested) { $pending = $listener.BeginGetContext($null, $null) }
         }
         if ($PendingBodies.Count) { Step-RequestBodies }
+        if ($script:Aw620Request) { Step-Aw620Request }
         if ($script:ShutdownRequested) { break }
         if ($script:DeathRun) { Step-DeathCurtain }
         if (-not $script:DeathRun -and $script:FxQueue.Count -gt 0) {
@@ -5678,8 +7568,12 @@ try {
         if (Test-Path $StopFlag) { Write-StudioLog '发现 studio_stop.flag，退出'; break }
     }
 } finally {
+    Close-Aw620Request
+    if($script:Mode -eq 'anim_heart'){try{Complete-HeartUpload $script:ModeState}catch{Write-StudioLog '退出时触摸板写入未完成'}}
+    Stop-LinkedWrites $script:ModeState
+    Stop-PlaybackMeter
+    if($script:MetricsWorker){$script:MetricsWorker.shell.Dispose()}
     if ($script:DeathRun) { Stop-DeathCurtain }
-    try { $listener.Stop(); $listener.Close() } catch {}
     # 退出时不再把整机写成黑色：停在 YMCC 最后写下的颜色，交还给 AWCC / Windows 灯光；
     # 只熄灭适配工具点亮过的测试灯珠。YMCC 没有已验证的办法让 AWCC 重新绘制主题。
     try { $script:Mode = 'idle'; $script:FxQueue.Clear() } catch {}
@@ -5691,3 +7585,19 @@ try {
     if (Test-Path $StopFlag) { Remove-Item $StopFlag -Force -ErrorAction SilentlyContinue }
     Write-StudioLog "控制台已退出；灯控调用 $($script:Cli.calls) 次，失败 $($script:Cli.fails) 次"
 }
+} finally {
+    if ($script:CoolingView) {try{$script:CoolingView.Dispose()}catch{}}
+    if ($script:CoolingMap) {try{$script:CoolingMap.Dispose()}catch{}}
+    if ($script:SensorView) {try{$script:SensorView.Write(0,[long]-1);$script:SensorView.Dispose()}catch{}}
+    if ($script:SensorMap) {try{$script:SensorMap.Dispose()}catch{}}
+    if ($null -ne $trayHost) { try { $trayHost.Dispose() } catch {} }
+    if ($null -ne $listener) {
+        try {
+            if ([IO.File]::Exists($script:InstanceFile) -and
+                [IO.File]::ReadAllText($script:InstanceFile) -ceq $script:InstanceId) {
+                [IO.File]::Delete($script:InstanceFile)
+            }
+        } finally { $listener.Close() }
+    }
+}
+exit 0

@@ -1,3 +1,4 @@
+import { mockRuntime } from './isolated-instance.mjs';
 // Per-zone rainbow wave (AWCC original) tests. Simulated CLI and simulated HID only; never touches real lights.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -5,12 +6,12 @@ import { once } from 'node:events';
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createServer, request } from 'node:http';
 
 const source = n => new URL('../' + n, import.meta.url);
-const REF = fileURLToPath(new URL('./rainbow-zones-ref/', import.meta.url));
+// Captured from YMCC-RainbowWave-Zones.ps1 (without -Send), 16 layouts × 3 speeds.
+const REF = JSON.parse(readFileSync(new URL('./rainbow-reference.json',import.meta.url),'utf8'));
 const host = '127.0.0.1';
 let passed = 0; const pass = m => { passed++; console.log('PASS ' + m); };
 const failures = [];
@@ -51,6 +52,7 @@ class Studio {
     const srv = createServer(); srv.listen(0, host); await once(srv, 'listening');
     const port = srv.address().port; await new Promise(r => srv.close(r));
     this.port = port; this.base = 'http://' + host + ':' + port;
+    await mockRuntime(this.f('YMCC-Runtime.ps1'), port);
     this.child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.f('AlienFX-Studio.ps1'), '-NoBrowser', '-Port', String(port), '-MaxMinutes', '6'], { cwd: this.dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     this.logs = '';
     this.child.stdout.on('data', b => { this.logs += b; }); this.child.stderr.on('data', b => { this.logs += b; });
@@ -96,7 +98,8 @@ function refPackets(zones, speed) {
   if (z.includes('keyboard') && chassis.length === 4) name = 'All';
   else if (chassis.length === 0) name = 'Keyboard';
   else name = chassis.map(x => cap[x]).join(',');
-  const txt = readFileSync(join(REF, name + '_' + speed[0].toUpperCase() + speed.slice(1) + '.txt'), 'utf8');
+  const txt = REF[name + '_' + speed[0].toUpperCase() + speed.slice(1)];
+  assert.ok(txt, 'Missing reference for '+name+' '+speed);
   const up = [], kb = [], play = [];
   for (const line of txt.split(/\r?\n/)) {
     let m;

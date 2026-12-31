@@ -3,7 +3,7 @@
 ## alienrgb-cli.exe
 
 - 组件 / Component: `alienrgb-cli.exe` (alienrgb-cli v10.2.1)
-- 来源 / Source: [T-Troll/alienfx-tools](https://github.com/T-Troll/alienfx-tools)
+- 来源 / Source: [T-Troll/alienfx-tools](https://github.com/T-Troll/alien-tools)
 - 许可证 / License: MIT License
 - 说明：本项目未修改该程序，仅随包分发用于发送灯光颜色指令。感谢 T-Troll 及 alienfx-tools 贡献者。
   This project redistributes the unmodified binary only to send lighting color commands. Thanks to T-Troll and the alienfx-tools contributors.
@@ -13,7 +13,7 @@ alienfx-tools 采用 MIT 许可证发布 / alienfx-tools is released under the M
 ```
 MIT License
 
-Copyright (c) T-Troll and alienfx-tools contributors
+Copyright (c) 2020 Rik Lain
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -36,8 +36,15 @@ SOFTWARE.
 
 ## Alienware 18 Area-51 (AA18250) 映射 / mapping
 
-Alienware 18 Area-51 (`AA18250`) 的灯位映射参考了 [T-Troll/alienfx-tools](https://github.com/T-Troll/alienfx-tools) 社区资料（issue #588）。
+Alienware 18 Area-51 (`AA18250`) 的灯位映射参考了 [T-Troll/alienfx-tools](https://github.com/T-Troll/alien-tools) 社区资料（issue #588）。
 The AA18250 LED mapping references community data from T-Troll/alienfx-tools (issue #588).
+
+## 社区映射与外设支持 / Community mappings and accessories
+
+社区键盘数据参考 [Alien Tools 设备表](https://github.com/T-Troll/alien-tools/blob/master/alienfx-gui/Mappings/devices.csv)，来源和适用范围见 app/mappings/community-keyboards.md。上文 MIT 许可及版权声明见 [Alien Tools 10.2.1 LICENSE](https://github.com/T-Troll/alien-tools/blob/10.2.1/LICENSE)。
+
+AW620M 和 AW520H 功能按需使用用户电脑上已安装且通过版本校验的 Dell 组件。本包不分发这些组件，相关软件和产品图片的权利归各自权利人。部分机型预览图通过第三方网址加载。
+Optional AW620M and AW520H features use compatible components already installed on the user's PC. No Dell plug-ins are distributed with this package.
 
 ## 商标 / Trademarks
 

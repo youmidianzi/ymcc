@@ -1,3 +1,4 @@
+import { mockRuntime } from './isolated-instance.mjs';
 // Device renumbering / extra peripherals / missing devices. Simulated CLI only; never touches real lights.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -55,6 +56,7 @@ async function start() {
   const srv = createServer(); srv.listen(0, host); await once(srv, 'listening');
   const port = srv.address().port; await new Promise(r => srv.close(r));
   base = 'http://' + host + ':' + port;
+  await mockRuntime(file('YMCC-Runtime.ps1'), port);
   child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file('AlienFX-Studio.ps1'),
     '-NoBrowser', '-Port', String(port), '-MaxMinutes', '3'], { cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', b => { logs += b; }); child.stderr.on('data', b => { logs += b; });
@@ -156,6 +158,23 @@ try {
   assert.ok(w.length >= 8 && d.every(x => x === 2 || x === 3), 'death preview: ' + w.join(' | '));
   pass('death preview writes only ELC #2 / keyboard #3 after reorder');
 
+  // Rejected probes must leave the running mode alone, including after hotplug.
+  const m620='Alienware AW620M, VID#16700, PID#12333, APIv9, 0 lights';
+  setStatus(table([L.elc, L.kbd, L.k510, m620, L.m610]));
+  const info=await api('/api/probe/info?refresh=1');
+  assert.deepEqual(info.devices.map(d=>d.canProbe),[true,true,false,false,false]);
+  await api('/api/mode',{mode:'anim_wave'});
+  before=writes().length;
+  for(const [dev,expectedVid,expectedPid,code] of [[3,16700,12333,400],[4,1121,20160,400],[8,1121,20160,400],[0,3426,11196,409]]){
+    const invalid=await probe('/api/probe/light',{dev,expectedVid,expectedPid,light:7});
+    assert.equal(invalid.status,code,JSON.stringify(invalid.body));
+    assert.equal((await api('/api/status')).mode,'anim_wave');
+  }
+  assert.ok(!devsIn(writes().slice(before)).some(x=>x>1));
+  await api('/api/mode',{mode:'idle'});
+  setStatus(table([L.elc,L.kbd,L.kbd]));
+  assert.equal((await probe('/api/probe/light',{dev:1,light:4})).status,409);
+  pass('external, stale, absent and duplicate targets refused without stopping playback');
   // 8. probe: refuse peripherals, allow internal devices, remap previously lit probe lights
   setStatus(table([L.m610, L.elc, L.kbd, L.k510]));
   before = writes().length;
@@ -166,7 +185,7 @@ try {
   pr = await probe('/api/probe/light', { dev: 9, light: 5, color: '#00FFFF' });
   assert.equal(pr.status, 400, JSON.stringify(pr.body));
   assert.equal(writes().slice(before).filter(l => /set(?:one|global)=(0|3|9),/.test(l)).length, 0, 'no writes to peripherals: ' + writes().slice(before).join(' | '));
-  pr = await probe('/api/probe/light', { dev: 2, light: 7, color: '#00FFFF', clearOthers: false });
+  pr = await probe('/api/probe/light', { dev: 2, light: 7, color: '#00FFFF', clearOthers: false, expectedVid:3426, expectedPid:11196 });
   assert.equal(pr.status, 200, JSON.stringify(pr.body));
   assert.match(writes().slice(-1)[0], /setone=2,7,0,255,255/);
   pass('probe refuses 610M #0, 510K #3 and absent #9, allows keyboard #2');

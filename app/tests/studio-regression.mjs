@@ -1,9 +1,10 @@
+import { mockRuntime } from './isolated-instance.mjs';
 // Run on Windows with Node 18+ using "node tests/studio-regression.mjs".
 // Only the disposable copy gets a simulated CLI. Never connect to a running Studio.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, basename, join, resolve } from 'node:path';
@@ -104,14 +105,23 @@ function upload(size, chunked, stall = false) {
   });
 }
 
-async function start(profile) {
+const classicModels = {
+  a51: 'Alienware 16 Area-51 AA16250',
+  aa18250: 'Alienware 18 Area-51 AA18250',
+  g16_7630: 'Dell G16 7630'
+};
+
+async function start(profile, model = classicModels[profile], manufacturer = 'Dell Inc.') {
+  assert.ok(model, 'Missing simulated computer model');
   const probe = createServer().listen(0, host);
   await once(probe, 'listening');
   const port = probe.address().port;
   await new Promise(resolve => probe.close(resolve));
   base = 'http://' + host + ':' + port + '/api/';
+  await mockRuntime(file('YMCC-Runtime.ps1'), port, undefined, { model, manufacturer });
+  appendFileSync(file('YMCC-Models.ps1'), "\nfunction Get-YmccLaptopSample($cache) { @{percent=76;scheme='test'} }\n");
   child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file('AlienFX-Studio.ps1'),
-    '-NoBrowser', '-Port', String(port), '-ProfileOverride', profile, '-MaxMinutes', '2'],
+    '-NoBrowser', '-Port', String(port), ...(profile ? ['-ProfileOverride', profile] : []), '-MaxMinutes', '2'],
     { cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', b => { logs += b; });
   child.stderr.on('data', b => { logs += b; });
@@ -126,7 +136,7 @@ async function stop() {
 }
 
 try {
-  for (const name of ['AlienFX-Studio.ps1', 'aa16250_zones.json', 'shortcut_profiles.json']) {
+  for (const name of ['AlienFX-Studio.ps1', 'aa16250_zones.json', 'shortcut_profiles.json', 'MediaSurface.cs']) {
     copyFileSync(source(name), file(name));
   }
   copyFileSync(source('AlienFX-AA16250.ps1'), file('wrapper.ps1'));
@@ -143,6 +153,53 @@ if ($fail -and $line -match $fail) { 'simulated failure'; exit 42 }
 exit 0
 `);
   fail('');
+  mkdirSync(file('mobile'));
+  copyFileSync(source('mobile/phone.html'),file('mobile/phone.html'));
+  writeFileSync(file('YMCC-Sensors.ps1'), [
+    'param([switch]$Library)',
+    'function Get-YmccFanSlots { 4 }',
+    'function Get-YmccSensorSample($cache) { @{state="ok";cpu=57;fans=@(0,2381);at=[datetime]::UtcNow.Ticks.ToString()} }'
+  ].join('\n'));
+  // Exercise normal auto-routing as well as attempts to override a restricted platform.
+  for (const { code, model = code, manufacturer, profile } of [
+    ...['DX13260','DA15260','AC16250','AC16251'].map(code => ({ code, profile: 'a51' })),
+    { model: 'Dell Notebook DN99999', code: 'unconfirmed' },
+    { model: 'Alienware 17 ZQ91234', manufacturer: 'Alienware', code: 'unconfirmed' },
+    { model: 'Alienware 16 Area-51 AA16250 AC16251', code: 'unconfirmed', profile: 'a51' }
+  ]) {
+    await start(profile, model, manufacturer);
+    const s=await status();
+    assert.equal(s.platform?.code,code,model);
+    assert.equal(s.platform.limited,true,model);
+    assert.equal(s.frame,undefined);
+    const view=await (await fetch(new URL('/',base))).text();
+    assert(view.includes('const desktopMonitor=true')&&!view.includes('__YMCC_INSTANCE__'));
+    // A valid local session rules out an unrelated origin or stale-page refusal.
+    const headers = { 'Content-Type':'application/json', Origin:new URL(base).origin, 'X-YMCC-Instance':s.instance };
+    const blocked = [
+      ['/api/mode', { mode:'anim_wave' }],
+      ['/api/paint', { zones:{ head:'#123456' } }],
+      ['/api/probe/light', { dev:0, light:5, color:'#00FFFF' }],
+      ['/api/off', {}]
+    ];
+    // DA15260 can open its separately guarded native trial panel.
+    if (code !== 'DA15260') blocked.push(['/api/fans/open', {}]);
+    for (const [path, body] of blocked) {
+      const reply = await raw('POST', path, { headers, body:JSON.stringify(body) });
+      assert.equal(reply.status,403,model+' '+path);
+    }
+    await waitFor(async()=> (await status()).power?.percent===76);
+    const thermal=(await status()).thermal;
+    if (profile) {
+      assert.equal(thermal.state,'unsupported','forced preview must not start the sampler');
+    } else {
+      assert.equal(thermal.fanSlots,2,model);
+      assert.deepEqual(thermal.fans,[0,2381],model);
+    }
+    await stop();
+    assert(!existsSync(file('calls.txt')),model+' attempted a hardware call');
+    console.log('PASS monitor-only '+model+' status, desktop UI, no hardware access or changes');
+  }
   await start('a51');
   const paint = { zones: { head: '#123456' } };
   assert.ok((await api('paint', paint)).ok);
@@ -284,7 +341,13 @@ exit 0
   assert.equal(v.body.matched, 'lol_live');
   assert.equal((await status()).mode, 'lol_live');
 
-  for (const [text, mode] of [['跟随前台软件', 'app_auto'], ['屏幕取色', 'ambilight'], ['彩虹波浪', 'anim_wave'], ['扫描', 'anim_scanner'],
+  // ProfileOverride locks device binding. Cinema must refuse this mock A51 before opening HID.
+  const priorMode=(await status()).mode;
+  v=await voice({text:'屏幕取色'});
+  assert.equal(v.status,400,JSON.stringify(v.body));
+  assert.match(v.body.error,/无法确认内置键盘/);
+  assert.equal((await status()).mode,priorMode);
+  for (const [text, mode] of [['跟随前台软件', 'app_auto'], ['彩虹波浪', 'anim_wave'], ['扫描', 'anim_scanner'],
     ['硬件监控', 'hardware_bar'], ['停止模式', 'idle'], ['英雄联盟', 'lol_live']]) {
     v = await voice({ text });
     assert.equal(v.status, 200, text + ' ' + JSON.stringify(v.body));
@@ -301,7 +364,7 @@ exit 0
   assert.equal(vs.frame.head, '#00D4FF');
   assert.equal(vs.frame.keyboard_all, '#00D4FF');
   assert.equal(vs.mode, 'idle');
-  for (const [text, hex] of [['红色', '#FF1A1A'], ['暖白', '#FFE4B5'], ['把灯调成紫色吧', '#9933FF'], ['白色', '#FFFFFF']]) {
+  for (const [text, hex] of [['红色', '#FF0000'], ['大红', '#FF0000'], ['纯红', '#FF0000'], ['战斗红', '#FF1A1A'], ['暖白', '#FFE4B5'], ['把灯调成紫色吧', '#9933FF'], ['白色', '#FFFFFF']]) {
     v = await voice({ text });
     assert.equal(v.status, 200, text + ' ' + JSON.stringify(v.body));
     assert.equal((await status()).frame.head, hex, text);
@@ -469,6 +532,30 @@ exit 0
     console.log('PASS ' + profile + ' full preview and restore, ' + r.play.totalMs + ' ms');
     await stop();
   }
+  mkdirSync(file('mappings'));
+  copyFileSync(source('mappings/community-keyboards.json'),file('mappings/community-keyboards.json'));
+  writeFileSync(file('fake.ps1'), `
+if($args[0] -eq 'status'){
+ '1 low-level devices found'
+ 'Device #3 - Keyboard, VID#3426, PID#53936, APIv5, 85 lights'
+}else{Add-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.txt') -Value ($args -join ' ') -Encoding ASCII}
+exit 0
+`);
+  await start(null,'Alienware m16 R1','Alienware');
+  const m16=await status();
+  assert.ok(m16.m16Keyboard?.available&&m16.device_profile==='community'&&!m16.has_chassis,'m16 identity and keyboard');
+  const m16Post=async(path,body)=>{
+    const headers={'Content-Type':'application/json',Origin:new URL(base).origin,'X-YMCC-Instance':m16.instance};
+    const r=await raw('POST','/api/'+path,{headers,body:JSON.stringify(body)});
+    assert.ok(r.body?.ok,JSON.stringify(r));
+  };
+  await m16Post('native-effect',{model:'darfon53936',effect:'breath',color:'#FF0000'});
+  assert.equal((await status()).m16Keyboard.effect,'breath');
+  await m16Post('accessories',{model:'darfon53936',zone:'all',color:'#00FF00'});
+  assert.deepEqual((await status()).m16Keyboard,{available:true,effect:'solid',color:'#00FF00'});
+  assert.equal(calls().at(-1).match(/setone=3,\d+,0,255,0/g)?.length,85);
+  console.log('PASS m16 real Studio routing with simulated CLI, exact keyboard and effect status');
+  await stop();
 } catch (error) {
   console.error(logs.slice(-3000));
   throw error;

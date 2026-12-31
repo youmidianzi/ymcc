@@ -1,8 +1,12 @@
 @echo off
 rem YMCC launcher entry. ASCII only, so it works on any Windows code page. Chinese text is printed by app\YMCC-Launcher.ps1.
 setlocal
-title YMCC
+title YMCC 2.0 Alpha
 if not exist "%~dp0app\YMCC-Launcher.ps1" goto notextracted
+if not "%~1"=="" goto commandline
+start "" powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0app\YMCC-Launcher.ps1" -DesktopLaunch
+exit /b %errorlevel%
+:commandline
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0app\YMCC-Launcher.ps1" %*
 exit /b %errorlevel%
 :notextracted

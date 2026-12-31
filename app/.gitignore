@@ -1,6 +1,7 @@
 # Local user settings
 custom_config.json
 custom_config.backup.json
+aw620-host.local.txt
 
 # Runtime files
 studio.log
@@ -24,3 +25,7 @@ release/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+studio.instance
+presets-from.local.txt
+custom_config.json.*.tmp
