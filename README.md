@@ -182,6 +182,16 @@ The studio exposes a local command endpoint so a voice assistant or another assi
   `alienrgb-cli.exe` comes from [T-Troll/alienfx-tools](https://github.com/T-Troll/alienfx-tools) (MIT). See `THIRD_PARTY_NOTICES.md`.
 - 发布 / Published by **有米电子 · [youmidianzi.com](https://youmidianzi.com)** · GitHub [@youmidianzi](https://github.com/youmidianzi)
 
+## 支持开发 / Supporting development
+
+YMCC 按 MIT 许可证免费提供，开发、测试与更多机型适配要花时间。如果它帮到了你，可以自愿支持继续开发；不赞助不影响任何功能，也不换取任何权益。
+
+[支持 YMCC 继续开发](https://youmidianzi.com/plugins/ymcc/support)
+
+YMCC is free software under the MIT License. Ongoing development, testing and support for more models takes time. If it helped you, you can voluntarily support that work. Support is entirely optional, buys no features, priority or entitlements, and does not change the license.
+
+[Support YMCC development](https://youmidianzi.com/plugins/ymcc/support)
+
 ## 许可证 / License
 
 MIT License，见 `LICENSE`。第三方组件见 `THIRD_PARTY_NOTICES.md`。

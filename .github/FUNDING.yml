@@ -1,0 +1,9 @@
+# .github/FUNDING.yml — YMCC 开源项目资助入口
+#
+# 规则依据：GitHub《Displaying a sponsor button in your repository》
+#   - custom: 最多 4 个完整 https:// URL，含 ":" 必须用引号包裹；
+#   - funding links 只用于「开源项目获得社区直接经济支持」，
+#     不得用于广告、门店引流、政治/社区/慈善团体。
+# 指向自有赞助说明页；完全自愿、无对价、不换取任何权益，软件按 MIT 继续免费。
+
+custom: ["https://youmidianzi.com/plugins/ymcc/support"]
